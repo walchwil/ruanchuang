@@ -11,10 +11,18 @@ services:
     environment:
       # 主服务会调用 Learning_DB 的 REST API；在容器网络中不能用 localhost
       LEARNING_DB_API_BASE_URL: "http://learning_api:8000/api/v1"
-      LEARNING_DB_INTERNAL_TOKEN: "${LEARNING_DB_INTERNAL_TOKEN:-}"
+      LEARNING_DB_INTERNAL_TOKEN: "${LEARNING_DB_INTERNAL_TOKEN:?set LEARNING_DB_INTERNAL_TOKEN in .env}"
+      JWT_SECRET_KEY: "${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env before starting compose}"
+      ENVIRONMENT: "docker"
 
       # ChromaDB 默认用相对路径 ./chroma_db；这里显式指到容器内持久化目录
       KNOWLEDGE_TREE_CHROMA_PATH: "/app/chroma_db"
+      KNOWLEDGE_TREE_CHROMA_HOST: "${KNOWLEDGE_TREE_CHROMA_HOST:-}"
+      KNOWLEDGE_TREE_CHROMA_PORT: "${KNOWLEDGE_TREE_CHROMA_PORT:-8000}"
+      KNOWLEDGE_TREE_CHROMA_SSL: "${KNOWLEDGE_TREE_CHROMA_SSL:-0}"
+      SERVER_WORKER_MODE: "${SERVER_WORKER_MODE:-local}"
+      JOB_DATABASE_URL: "${JOB_DATABASE_URL:-}"
+      JOB_STORAGE_ROOT: "/app"
       # 可选 hash（离线 smoke test）；生产环境留空以使用 SentenceTransformer
       KNOWLEDGE_TREE_EMBEDDING_MODE: "${KNOWLEDGE_TREE_EMBEDDING_MODE:-}"
       # 冷启动时从 Learning_DB 恢复最近问题；失败会自动退回内存会话
@@ -25,9 +33,6 @@ services:
       # 若你需要离线运行（不调用外部大模型），取消注释：
       # CHAT_DISABLE_LLM: "1"
       # CHAT_MEMORY_DISABLE_LLM: "1"
-
-      # 若你不想启动/依赖 Learning_DB（只跑本地文件落盘），取消注释：
-      # LEARNING_DB_DISABLE: "1"
 
       # 代理环境下建议设置 NO_PROXY，避免对内部服务走代理
       NO_PROXY: "localhost,127.0.0.1,learning_api,learning_db"
@@ -64,8 +69,8 @@ services:
 
   learning_api:
     build:
-      context: ./Learning_DB-master
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: Learning_DB-master/Dockerfile
     restart: unless-stopped
     ports:
       - "8000:8000"
@@ -74,9 +79,11 @@ services:
       ENVIRONMENT: "docker"
       # 从宿主机 .env 注入，避免把 JWT 签名密钥写进镜像或仓库
       JWT_SECRET_KEY: "${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env before starting compose}"
-      LEARNING_DB_INTERNAL_TOKEN: "${LEARNING_DB_INTERNAL_TOKEN:-}"
+      LEARNING_DB_INTERNAL_TOKEN: "${LEARNING_DB_INTERNAL_TOKEN:?set LEARNING_DB_INTERNAL_TOKEN in .env}"
       DB_STARTUP_MAX_RETRIES: "30"
       DB_STARTUP_RETRY_SECONDS: "2"
+    volumes:
+      - ./data:/app/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=2)"]
       interval: 5s
@@ -86,5 +93,32 @@ services:
       learning_db:
         condition: service_healthy
 
+  archive_store:
+    profiles: ["archive"]
+    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server /data --console-address :9001
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: "${ARCHIVE_S3_ACCESS_KEY:-}"
+      MINIO_ROOT_PASSWORD: "${ARCHIVE_S3_SECRET_KEY:-}"
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - archive_data:/data
+
+  vector_store:
+    profiles: ["shared"]
+    image: chromadb/chroma:1.5.9
+    restart: unless-stopped
+    environment:
+      IS_PERSISTENT: "TRUE"
+      PERSIST_DIRECTORY: "/chroma/chroma"
+      ANONYMIZED_TELEMETRY: "FALSE"
+    volumes:
+      - remote_chroma_data:/chroma/chroma
+
 volumes:
   mysql_data:
+  archive_data:
+  remote_chroma_data:

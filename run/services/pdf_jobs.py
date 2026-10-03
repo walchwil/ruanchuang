@@ -11,6 +11,7 @@ import uuid
 
 from run.services.elite_ideas_persistence import _atomic_write_json
 from run.services.sparky_history import _archive_lock, _generation_lock
+from run.services.storage_capacity import require_space
 
 
 class PdfJobConflict(ValueError):
@@ -64,12 +65,15 @@ class PdfJobStore:
         filename = filename or "upload.pdf"
         job_id = hashlib.sha256(f"{user_id}|{request_id}".encode()).hexdigest() if user_id is not None else str(uuid.uuid4())
         path = self._path(job_id)
+        require_space(path)
         path.mkdir(parents=True, exist_ok=True)
         handle, temporary = tempfile.mkstemp(prefix="upload-", suffix=".pending", dir=path)
         try:
             digest, byte_size = hashlib.sha256(), 0
             with os.fdopen(handle, "wb") as output:
                 while chunk := stream.read(64 * 1024):
+                    if byte_size % (4 * 1024 * 1024) == 0:
+                        require_space(path, len(chunk))
                     output.write(chunk)
                     digest.update(chunk)
                     byte_size += len(chunk)
@@ -147,7 +151,7 @@ class PdfJobStore:
     def run(self, job_id, generator):
         path, request = self._request(job_id, internal=True)
         execution = path / "execution.json"
-        # ponytail: native locks coordinate processes sharing this directory; shared job DB for multiple hosts.
+        # Native shared-volume locks and optional MySQL admission protect the same stable job identity.
         with _generation_lock(str(execution)), _archive_lock(execution):
             if (path / "result.json").exists():
                 self._result(path, request)

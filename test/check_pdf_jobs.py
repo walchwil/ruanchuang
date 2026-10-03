@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse
-from fastapi.testclient import TestClient
+from trusted_client import TestClient
 from pydantic import BaseModel
 from run.services.pdf_jobs import PdfJobConflict, PdfJobStore
 from run.services.pdf_derivatives import PdfDerivativeStore
@@ -53,8 +53,11 @@ class PdfJobsCheck(unittest.TestCase):
         names = {"JobCreateResp", "JobStatusResp", "create_pdf_job", "get_pdf_job", "get_pdf_job_result", "_run_knowledge_tree_job"}
         if startup:
             names |= {"_start_elite_history_replay", "_stop_elite_history_replay"}
-        source = ast.parse((ROOT / "run/server.py").read_text(encoding="utf-8"))
+        source = __import__("gateway_route_source").parse_gateway(ROOT)
         selected = ast.Module(body=[node for node in source.body if getattr(node, "name", None) in names], type_ignores=[])
+        from run.api import gateway_schemas
+        namespace.update({name: getattr(gateway_schemas, name) for name in names if hasattr(gateway_schemas, name)})
+        namespace.setdefault("router", namespace["app"])
         exec(compile(selected, str(ROOT / "run/server.py"), "exec"), namespace)
         return app
 

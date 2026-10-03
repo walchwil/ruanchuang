@@ -36,6 +36,13 @@ def _generation_lock(key):
 
 @contextmanager
 def _archive_lock(path):
+    from run.services.job_coordination import coordinate_job
+    with coordinate_job(path), _native_archive_lock(path):
+        yield
+
+
+@contextmanager
+def _native_archive_lock(path):
     """Native advisory lock also survives worker restarts without stale lock ownership."""
     path.parent.mkdir(parents=True, exist_ok=True)
     # Keep the lock inode: deleting it would allow a new worker to bypass an existing waiter's lock.

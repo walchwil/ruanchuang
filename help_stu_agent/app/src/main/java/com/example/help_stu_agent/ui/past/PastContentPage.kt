@@ -42,7 +42,7 @@ data class RecommendBrief(
 suspend fun fetchRecommendation(userId: Int): RecommendBrief? = withContext(Dispatchers.IO) {
     val url = "http://10.29.142.138:8001/recommend?user_id=$userId&limit=1"
 
-    val client = OkHttpClient()
+    val client = com.example.help_stu_agent.data.net.AuthenticatedHttp.client
     val request = Request.Builder().url(url).build()
 
     try {

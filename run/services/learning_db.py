@@ -6,7 +6,6 @@ policy here prevents every route from knowing URL, proxy, and payload details.
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 from datetime import datetime
@@ -15,6 +14,15 @@ from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
 import requests
+from DB.auth import verified_user
+from fastapi import HTTPException
+
+
+class LearningSession(requests.Session):
+    def request(self, method, url, **kwargs):
+        # Service credentials and private bodies must never follow an API redirect.
+        kwargs["allow_redirects"] = False
+        return super().request(method, url, **kwargs)
 
 
 def api_base_url() -> str:
@@ -23,29 +31,44 @@ def api_base_url() -> str:
 
 def requests_session_for_url(url: str) -> requests.Session:
     """Create a session that bypasses ambient proxies for local services."""
-    session = requests.Session()
+    session = LearningSession()
     try:
         host = (urlparse(url).hostname or "").lower()
     except Exception:
         host = ""
     if host in ("localhost", "127.0.0.1"):
         session.trust_env = False
+    target = urlparse(api_base_url())
+    requested = urlparse(url)
+    credential = os.getenv("LEARNING_DB_INTERNAL_TOKEN", "")
+    if credential and (requested.scheme, requested.netloc) == (target.scheme, target.netloc):
+        session.headers["X-Internal-Token"] = credential
     return session
 
 
 def try_extract_user_id_from_jwt(token: str | None) -> Optional[int]:
     if not isinstance(token, str) or not token.strip():
         return None
-    parts = token.split(".")
-    if len(parts) < 2:
-        return None
-    payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
     try:
-        payload = json.loads(base64.urlsafe_b64decode(payload_b64.encode("utf-8")).decode("utf-8"))
-    except Exception:
+        return verified_user(token)
+    except HTTPException:
         return None
-    value = payload.get("user_id") if isinstance(payload, dict) else None
-    return value if isinstance(value, int) else None
+
+
+def require_owned_record(resource: str, identity: int, owner: int):
+    url = f"{api_base_url()}/{resource}/{identity}"
+    try:
+        with requests_session_for_url(url) as session:
+            response = session.get(url, params={"user_id": owner}, timeout=(0.2, 2))
+        if response.status_code == 404:
+            raise HTTPException(404, "Related record not found")
+        response.raise_for_status()
+        record = response.json()
+        if record.get("user_id") != owner or record.get("id") != identity:
+            raise HTTPException(404, "Related record not found")
+        return record
+    except requests.RequestException as error:
+        raise HTTPException(503, "Related record verification unavailable") from error
 
 
 def persist_user_screenshot(

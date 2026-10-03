@@ -35,6 +35,8 @@ def generate_owned_photo(image_bytes, *, filename, user_id, identity, created_at
             archive = json.loads(path.read_text(encoding="utf-8"))
             if archive["request"] != request: raise ValueError("Photo identity reused for different inputs")
             return archive["result"], str(path)
+        from run.services.storage_capacity import require_space
+        require_space(path.parent, len(image_bytes))
         _atomic_write_json(str(intent), request)
         analyzed_path = Path(project_root) / "data/data_screenshot/analysis" / f"{key}_full_info.json"
         if analyzed_path.exists():

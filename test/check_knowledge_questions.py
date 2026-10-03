@@ -23,7 +23,7 @@ class KnowledgeQuestionCheck(unittest.TestCase):
         os.environ["KNOWLEDGE_QUESTION_DIR"] = str(Path(cls.files.name) / "default-questions")
         os.environ["KNOWLEDGE_TREE_EMBEDDING_MODE"] = "hash"
         os.environ["HF_HUB_OFFLINE"] = "1"
-        from fastapi.testclient import TestClient
+        from trusted_client import TestClient
         from main import app
         from database import engine, SessionLocal, UserInformation
         cls.engine = engine

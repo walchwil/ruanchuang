@@ -69,7 +69,7 @@ class MeetingTranscribeWorker(
 
     }
 
-    private val baseUrl = "http://10.29.142.138:8001"
+    private val baseUrl = com.example.help_stu_agent.data.net.BackendEndpoints.gateway.trimEnd('/')
     private val endpoint = "/meeting_transcribe"
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
@@ -197,7 +197,7 @@ class MeetingTranscribeWorker(
             .addFormDataPart("file", uploadPayload.fileName, uploadPayload.body)
             .build()
 
-        val client = OkHttpClient.Builder()
+        val client = com.example.help_stu_agent.data.net.AuthenticatedHttp.builder()
             .connectTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(120, TimeUnit.SECONDS)
             .readTimeout(300, TimeUnit.SECONDS)

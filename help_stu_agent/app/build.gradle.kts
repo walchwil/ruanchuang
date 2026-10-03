@@ -1,5 +1,6 @@
 import java.util.Properties
 import java.io.FileInputStream
+import java.net.URI
 
 plugins {
     alias(libs.plugins.android.application)
@@ -29,8 +30,16 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        val key = localProperties.getProperty("DEEPSEEK_API_KEY") ?: ""
-        buildConfigField("String", "DEEPSEEK_API_KEY", "\"$key\"")
+        for ((name, fallback) in mapOf(
+            "LEARNING_API_BASE_URL" to "http://10.29.238.57:8000/",
+            "MAIN_API_BASE_URL" to "http://10.29.142.138:8001/",
+            "OPEN_SOURCE_API_BASE_URL" to "http://10.29.238.57:8003/"
+        )) {
+            val endpoint = providers.gradleProperty(name).orNull ?: localProperties.getProperty(name) ?: fallback
+            val uri = URI(endpoint)
+            require(uri.scheme in setOf("http", "https") && uri.host != null && uri.userInfo == null)
+            buildConfigField("String", name, "\"${endpoint.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+        }
 
     }
 

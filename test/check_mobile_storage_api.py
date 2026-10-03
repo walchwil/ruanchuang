@@ -21,7 +21,7 @@ class MobileStorageApiCheck(unittest.TestCase):
         os.environ["DATABASE_URL"] = "sqlite:///" + (Path(cls.directory.name) / "check.db").as_posix()
         sys.path.insert(0, str(project_root))
         sys.path.insert(0, str(project_root / "Learning_DB-master"))
-        from fastapi.testclient import TestClient
+        from trusted_client import TestClient
         from main import app
         from database import engine, SessionLocal, UserInformation
 

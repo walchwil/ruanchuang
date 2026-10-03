@@ -37,6 +37,7 @@ class KnowledgeQuestionStore:
     def __init__(self, directory):
         self.directory = Path(directory).resolve()
         self.cursor = 0
+        self.analysis_cursor = 0
 
     def _session_path(self, request):
         identity = [request.get("user_id"), request.get("tree_id"), request.get("map_id"), request["session_id"]]
@@ -143,7 +144,7 @@ class KnowledgeQuestionStore:
             _atomic_write_json(str(receipt_path), body)
         return True
 
-    def chat_history(self, session_id, user_id, tree_id, map_id, node_id, limit=50, before=None):
+    def chat_history(self, session_id, user_id, tree_id, map_id, node_id, limit=50, before=None, *, restore_sql=False):
         """Explicit node restoration; never invoked by the question/model hot path."""
         scope = {"session_id": session_id, "user_id": user_id, "tree_id": tree_id, "map_id": map_id}
         if type(user_id) is not int or user_id <= 0 or not tree_id or not node_id or not 1 <= limit <= 100:
@@ -156,6 +157,12 @@ class KnowledgeQuestionStore:
                 boundary = (_time(timestamp), receipt)
             except (TypeError, ValueError): raise ValueError("Invalid node history cursor") from None
         cutoff = self._state(scope).get("cleared_before")
+        effective_cutoff = cutoff
+        if restore_sql:
+            from run.services.question_history import restore_sql_history
+            remote_cutoff = restore_sql_history(self, scope, node_id)
+            if remote_cutoff and (not effective_cutoff or _time(remote_cutoff) > _time(effective_cutoff)):
+                effective_cutoff = remote_cutoff
         hidden = self._chat_hidden(scope, node_id)
         rows = []
         # ponytail: explicit history scans one scope's archives; use an indexed archive catalogue when history volume warrants it.
@@ -169,6 +176,7 @@ class KnowledgeQuestionStore:
             receipt = _hash(identity)
             if receipt in hidden: continue
             order = (_time(job["accepted_at"]), receipt)
+            if effective_cutoff and order[0] <= _time(effective_cutoff): continue
             if boundary and order >= boundary: continue
             try: result = self.result(identity)
             except QuestionCleared: continue
@@ -349,6 +357,7 @@ class KnowledgeQuestionStore:
                     raise ValueError("Invalid analysis receipt; retained")
                 self._pending_path(identity, "analysis_pending").unlink(missing_ok=True)
                 return analysis_id
+
             if analysis_path.exists():
                 checkpoint = json.loads(analysis_path.read_text(encoding="utf-8"))
                 if checkpoint.get("version") != 1 or checkpoint.get("result_sha256") != _hash(result) or not isinstance(checkpoint.get("analysis"), str):
@@ -373,6 +382,45 @@ class KnowledgeQuestionStore:
                 _atomic_write_json(str(receipt_path), expected_receipt)
                 self._pending_path(identity, "analysis_pending").unlink(missing_ok=True)
                 return analysis_id
+
+    def rebuild_analysis_index(self, qa_for_scope, limit=10):
+        """Audit committed analysis text; missing vectors never trigger a new model call."""
+        paths = sorted((self.directory / "jobs").glob("*/*/analysis.json"))
+        if not paths: return 0
+        restored = 0
+        for offset in range(min(limit, len(paths))):
+            checkpoint_path = paths[(self.analysis_cursor + offset) % len(paths)]
+            identity = checkpoint_path.parent.parent.name + "." + checkpoint_path.parent.name
+            try:
+                path, job = self._read(identity)
+                request = job["request"]
+                if type(request.get("user_id")) is not int or request["user_id"] <= 0:
+                    continue
+                with _generation_lock(str(checkpoint_path)), _archive_lock(checkpoint_path):
+                    result = self.result(identity)
+                    checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+                    if result is None or checkpoint.get("version") != 1 or checkpoint.get("result_sha256") != _hash(result) or not isinstance(checkpoint.get("analysis"), str):
+                        raise ValueError("Invalid analysis source; retained")
+                    qa = qa_for_scope(request)
+                    analysis_id = "kt_analysis_" + _hash(identity)
+                    metadata = {"userId": request["user_id"], "treeId": request.get("tree_id"), "mapId": request.get("map_id"),
+                        "nodeId": request.get("node_id"), "nodeTitle": request.get("node_title"),
+                        "nodePath": " > ".join(request["node_path"]) if isinstance(request.get("node_path"), list) else request.get("node_path")}
+                    metadata = {key: value for key, value in metadata.items() if value is not None}
+                    current = qa.learning_search.collection.get(ids=[analysis_id], include=["documents", "metadatas"])
+                    if current["ids"] and current["documents"][0] == checkpoint["analysis"] and all(current["metadatas"][0].get(k) == v for k, v in metadata.items()):
+                        continue
+                    self._check_clear(job)
+                    saved = qa.save_learning_analysis(query=result["query"], learning_analysis=checkpoint["analysis"],
+                        metadata=metadata, doc_id=analysis_id)
+                    if saved != analysis_id: raise ValueError("Analysis rebuild identity mismatch")
+                    restored += 1
+            except QuestionCleared:
+                continue
+            except Exception as error:
+                print("[knowledge_analysis] rebuild retained", identity, type(error).__name__)
+        self.analysis_cursor = (self.analysis_cursor + min(limit, len(paths))) % len(paths)
+        return restored
 
     def local_questions(self, session_id, user_id=None, tree_id=None, map_id=None, limit=10, before=None, include_pending=False):
         scope = {"session_id": session_id, "user_id": user_id, "tree_id": tree_id, "map_id": map_id}

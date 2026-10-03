@@ -1,6 +1,20 @@
 # VCS
 .git
 .gitignore
+.env
+**/.env
+.jdk/
+.gradle-home/
+android-sdk/
+.mysql/
+help_stu_agent/
+ASR_in_mobile/
+mem0/
+mem0_xwj/
+outputs/
+_python_*_backup_*/
+backups/
+archive_objects/
 
 # Python
 __pycache__/

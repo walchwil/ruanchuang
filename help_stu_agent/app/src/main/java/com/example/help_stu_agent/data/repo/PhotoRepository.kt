@@ -306,7 +306,7 @@ class PhotoRepository internal constructor(
     companion object {
         // ponytail: serialize this module's mutations; per-account locks if contention becomes measurable.
         private val storageMutex = Mutex()
-        private val client = OkHttpClient.Builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(90, TimeUnit.SECONDS).build()
+        private val client = com.example.help_stu_agent.data.net.AuthenticatedHttp.builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(90, TimeUnit.SECONDS).build()
         internal fun digest(file: File): String {
             val hash = MessageDigest.getInstance("SHA-256")
             file.inputStream().use { input ->

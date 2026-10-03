@@ -11,7 +11,7 @@ import json
 import os
 import time
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 
@@ -48,7 +48,7 @@ def find_daily_brief_path(*, daily_briefs_dir: str, user_id: int, target_date: s
     return max(candidates, key=os.path.getmtime)
 
 
-def load_today_handouts(*, handout_dir: str, target_date: str | None = None) -> list[dict]:
+def load_today_handouts(*, handout_dir: str, target_date: str | None = None, user_id: int | None = None) -> list[dict]:
     target_date = target_date or datetime.now().strftime("%Y-%m-%d")
     if not os.path.isdir(handout_dir):
         return []
@@ -56,6 +56,8 @@ def load_today_handouts(*, handout_dir: str, target_date: str | None = None) -> 
     handouts: list[dict] = []
     for fname in os.listdir(handout_dir):
         if not fname.endswith("_handout.json"):
+            continue
+        if user_id is not None and not fname.startswith(f"user{user_id}_"):
             continue
         path = os.path.join(handout_dir, fname)
         try:
@@ -153,4 +155,73 @@ def _matches_source(path: str, source_file: str) -> bool:
         return source == source_file or os.path.basename(source) == os.path.basename(source_file)
     except Exception:
         return False
+
+
+
+def build_daily_brief_create_payload(payload: dict) -> dict[str, Any]:
+    """将本项目的简报 payload 映射为 Learning_DB API 的 DailyBriefCreate 结构。"""
+
+    user_id = payload.get("user_id")
+
+    posterior_insight = payload.get("posterior_insight")
+    if not isinstance(posterior_insight, str):
+        posterior_insight = str(posterior_insight) if posterior_insight is not None else ""
+    posterior_insight = truncate_chars(posterior_insight, 100)
+
+    key_concepts = payload.get("key_concepts")
+    if not isinstance(key_concepts, str):
+        key_concepts = str(key_concepts) if key_concepts is not None else ""
+
+    created_at = payload.get("created_at")
+    if isinstance(created_at, str) and created_at.strip():
+        created_at_value: Any = created_at
+    elif isinstance(created_at, datetime):
+        created_at_value = created_at.isoformat()
+    else:
+        created_at_value = datetime.now(timezone.utc).isoformat()
+
+    review_stage = payload.get("review_stage")
+    if not isinstance(review_stage, int):
+        try:
+            review_stage = int(review_stage)
+        except Exception:
+            review_stage = 0
+
+    user_reflect = payload.get("User_reflect")
+    if not isinstance(user_reflect, str):
+        user_reflect = payload.get("user_reflect")
+    if not isinstance(user_reflect, str):
+        user_reflect = ""
+
+    source_handouts_raw = payload.get("source_handouts")
+    source_handouts = truncate_chars(normalize_source_handouts(source_handouts_raw), 100)
+
+    origin = payload.get("origin")
+    if origin not in ("SC", "PDF"):
+        origin = "PDF"
+
+    prompt_question = payload.get("prompt_question")
+    if not isinstance(prompt_question, str) or not prompt_question.strip():
+        qs = payload.get("prompt_questions")
+        if isinstance(qs, list):
+            prompt_question = "\n".join([q.strip() for q in qs if isinstance(q, str) and q.strip()])
+        else:
+            prompt_question = ""
+
+    return {
+        "user_id": user_id,
+        "posterior_insight": posterior_insight,
+        "key_concepts": key_concepts,
+        "created_at": created_at_value,
+        "review_stage": review_stage,
+        "User_reflect": user_reflect,
+        "source_handouts": source_handouts,
+        "origin": origin,
+        "prompt_question": prompt_question,
+    }
+
+
+def truncate_chars(text: str, max_chars: int) -> str:
+    value = (text or "").strip()
+    return value if len(value) <= max_chars else value[:max_chars - 1] + "…"
 

@@ -2,27 +2,18 @@
 ChromaDB 上下文压缩 API 服务
 提供 HTTP API 供前端和服务器调用
 """
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import List, Dict, Optional, Any
 from datetime import datetime
 import uvicorn
 import os
-import threading
-from collections import OrderedDict
-
-# 全局 QA 系统（会懒性初始化）
-qa_system = None
-
-def get_qa_system():
-    """懒性初始化 QA 系统，避免循环导入"""
-    global qa_system
-    if qa_system is None:
-        from learning_qa import create_qa_system
-        qa_system = create_qa_system()
-    return qa_system
-
+import sys
+from pathlib import Path
+from dotenv import load_dotenv
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 # 导入 ChromaDB 搜索模块
 from chroma_search import (
@@ -161,6 +152,8 @@ class QARequest(BaseModel):
     nLearningResults: int = Field(default=3, ge=1, le=10, description="学习分析结果数")
     nQaResults: int = Field(default=5, ge=1, le=10, description="QA 结果数")
     saveAnalysis: bool = Field(default=True, description="是否保存分析")
+    requestId: Optional[str] = Field(default=None, max_length=64)
+    deferAnalysis: bool = True
 
 
 # ============ 响应模型 ============
@@ -404,79 +397,25 @@ def list_collections():
 
 
 # ============ RAG 问答端点 ============
-qa_sessions = OrderedDict()
-_session_lock = threading.Lock()
-
-def get_session_qa(session_id: str, user_id=None, tree_id=None, map_id=None):
-    """获取或创建会话的 QA 系统"""
-    key = (user_id, str(tree_id or "").strip(), map_id, session_id)
-    with _session_lock:
-        if key not in qa_sessions:
-            from learning_qa import create_qa_system
-            qa_sessions[key] = create_qa_system(owned=user_id is not None)
-        qa = qa_sessions[key]
-        qa_sessions.move_to_end(key)
-        while len(qa_sessions) > max(1, int(os.getenv("KNOWLEDGE_TREE_MAX_SESSIONS", "128"))):
-            qa_sessions.popitem(last=False)
-        return qa
-
-
 @app.post("/api/v1/qa/ask")
-def qa_ask(request: QARequest):
-    """
-    RAG 问答接口
-    
-    根据用户问题，结合学习分析历史和知识库进行智能问答。
-    
-    Args:
-        request: 包含会话ID、问题和检索参数的请求
-    
-    Returns:
-        问答结果、学习分析和相关上下文
-        
-    Raises:
-        HTTPException: 500 - 问答处理失败
-    """
+def qa_ask(request: QARequest, http_request: Request):
+    """Compatibility endpoint; all QA now uses the gateway's durable pipeline."""
+    import requests
+    from run.services.learning_db import requests_session_for_url
+    url = os.getenv("KNOWLEDGE_GATEWAY_URL", "http://127.0.0.1:8001").rstrip("/") + "/api/v1/qa/ask"
+    headers = {key: http_request.headers[key] for key in ("authorization", "x-internal-token") if key in http_request.headers}
     try:
-        qa = get_session_qa(request.sessionId, request.userId, request.treeId, request.mapId)
-        with qa.request_lock:
-            result = qa.answer(
-                query=request.query,
-                n_learning_results=request.nLearningResults,
-                n_qa_results=request.nQaResults,
-                save_analysis=request.saveAnalysis,
-                node_context={
-                    "user_id": request.userId,
-                    "map_id": request.mapId,
-                    "tree_id": request.treeId,
-                    "node_id": request.nodeId,
-                    "node_path": request.nodePath,
-                    "node_title": request.nodeTitle,
-                },
-                trajectory=getattr(qa, "trajectory_history", []),
-            )
-        return create_response(
-            200,
-            "success",
-            {
-                "sessionId": request.sessionId,
-                "query": result.get("query", request.query),
-                "answer": result.get("answer", ""),
-                "learningAnalysis": result.get("learning_analysis"),
-                "analysisId": result.get("analysis_id"),
-                "learningContext": result.get("learning_context"),
-                "qaContext": result.get("qa_context"),
-                "rewrittenQuery": result.get("rewritten_query"),
-                "retrievedNodeIds": result.get("retrieved_node_ids", []),
-                "retrievalLatencyMs": result.get("retrieval_latency_ms"),
-                "nodeId": request.nodeId,
-            }
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=create_response(500, "问答失败", error="MODEL_ERROR")
-        )
+        with requests_session_for_url(url) as session:
+            response = session.post(url, json=request.model_dump(exclude_none=True), headers=headers, timeout=(2, 300))
+        forwarded = {key: value for key, value in response.headers.items() if key.lower().startswith("x-knowledge-")}
+        return Response(response.content, status_code=response.status_code, media_type="application/json", headers=forwarded)
+    except requests.RequestException as error:
+        raise HTTPException(503, "Knowledge gateway unavailable; retry the original request") from error
+
+
+from DB.auth import secure_routes
+secure_routes(app, public={"/health"}, gateway=True,
+    service_only={route.path for route in app.routes if hasattr(route, "path") and route.path != "/api/v1/qa/ask"})
 
 
 # ============ 启动服务 ============

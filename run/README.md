@@ -1,3 +1,46 @@
+## Current debt fixes — 2026-10-04
+
+This section supersedes older phase notes below where they describe missing
+JWT authorization, independent 8002 QA, SQL-only history or vector rebuilds.
+
+- `run/server.py` composes lifecycle, PDF and business routers; HTTP contracts
+  live in `run/api/gateway_schemas.py`. Knowledge, briefs, recommendations,
+  screenshots and activities have separate route modules. Shared durable
+  stores live in `run/services/job_stores.py`; archive/recovery services do not
+  own HTTP contracts. Learning API domains are split under
+  `Learning_DB-master/api/`, with shared contracts in `api_schemas.py`.
+- Both APIs enforce signed bearer credentials and account ownership. JWT and
+  internal service keys must match across services. The gateway requires a
+  reachable Learning API to validate active account identity; outages return
+  503 and phone pending inputs remain retryable. Raw vector writes require
+  internal credentials. Existing authenticated mobile routes remain intact.
+- Android backend origins come from BuildConfig/`BackendEndpoints`; override
+  `LEARNING_API_BASE_URL`, `MAIN_API_BASE_URL` or
+  `OPEN_SOURCE_API_BASE_URL` through Gradle properties/local.properties. Login and
+  every backend client use the common session interceptor. No API key is
+  embedded in the APK.
+- The old 8002 `/api/v1/qa/ask` forwards to the primary durable workflow and
+  returns its completion headers. SQL-only node answers are restored with
+  account/tree/map/node validation and pagination. Analysis vectors are
+  reconstructed from committed text when collections are lost, without
+  repeating cloud calls. Explicit display clear and SQL cutoff remain valid.
+- Approved legacy files can enter durable histories through the reviewed
+  hash/account manifest. Unproven ownership stays unassigned; edited/deleted
+  briefs are not overwritten/resurrected. See [database operations](../DB/README.md)
+  for initialization, backup/restore, S3 retention and shared-worker setup.
+
+Verified: 12 authorization checks; 8 storage checks; 4 SQL/index recovery;
+5 reviewed archive imports; 6 real MySQL checks including dump/import and
+two-process locking; existing photo/PDF/Sparky/Elite/index/question regressions.
+Android: 111 JVM checks and debug APK build passed. These are local code,
+files/SQL/Chroma and substituted model/HTTP checks. Native Android, remote S3,
+production deployment, actual semantic recall and end-to-end TTFT remain
+unverified. New local `data/learning.db` is a development DB, not the recovered
+historical server account registry.
+
+
+---
+
 # Main API structure
 
 `server.py` remains the compatibility entrypoint and application composition

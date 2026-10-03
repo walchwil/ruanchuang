@@ -12,7 +12,7 @@ from elite_idea_api import router as elite_idea_router
 from sparky_link_api import router as sparky_link_router
 from photo_api import router as photo_router
 from knowledge_index_api import router as knowledge_index_router
-from database import engine, Base, ensure_schema_compatibility
+from database import engine, Base, ensure_schema_compatibility, ensure_legacy_parent_indexes
 
 app = FastAPI(
     title="Learning Management System API",
@@ -33,10 +33,14 @@ async def _startup_init_db() -> None:
         try:
             with engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
+            ensure_legacy_parent_indexes()
             Base.metadata.create_all(bind=engine)
             ensure_schema_compatibility()
             return
         except OperationalError as e:
+            code = getattr(e.orig, "args", [None])[0]
+            if engine.dialect.name == "mysql" and code not in {2002, 2003, 2006, 2013}:
+                raise RuntimeError("Database schema initialization failed; check migration compatibility") from e
             last_exc = e
             await asyncio.sleep(delay_seconds)
         except Exception as e:
@@ -65,3 +69,6 @@ app.include_router(knowledge_index_router, prefix="/api/v1")
 @app.get("/")
 def read_root():
     return {"message": "Welcome to Learning Management System API"}
+
+from DB.auth import secure_routes
+secure_routes(app, public={"/", "/api/v1/login", "/api/v1/register"})

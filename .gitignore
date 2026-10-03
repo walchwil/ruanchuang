@@ -18,8 +18,13 @@ chroma_db/
 /.gradle-home/
 /.jdk/
 /android-sdk/
+/.mysql/
 
 # Local verification output and repair snapshots are not source files.
 /data/test/
 /_python_*_backup_*/
 /outputs/
+/backups/
+/archive_objects/
+/data/development-jwt.key
+/data/legacy_ownership.json

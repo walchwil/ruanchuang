@@ -183,11 +183,17 @@ def get_embedding_function():
 
 def get_chroma_client(path: str = DEFAULT_CHROMA_PATH):
     """获取或创建 ChromaDB 客户端"""
-    normalized_path = os.path.abspath(os.path.expanduser(str(path or DEFAULT_CHROMA_PATH)))
+    host = os.getenv("KNOWLEDGE_TREE_CHROMA_HOST")
+    normalized_path = (f"http://{host}:{os.getenv('KNOWLEDGE_TREE_CHROMA_PORT', '8000')}" if host else
+        os.path.abspath(os.path.expanduser(str(path or DEFAULT_CHROMA_PATH))))
     client = _chroma_clients.get(normalized_path)
     if client is None:
-        os.makedirs(normalized_path, exist_ok=True)
-        client = chromadb.PersistentClient(path=normalized_path)
+        if host:
+            client = chromadb.HttpClient(host=host, port=int(os.getenv("KNOWLEDGE_TREE_CHROMA_PORT", "8000")),
+                ssl=os.getenv("KNOWLEDGE_TREE_CHROMA_SSL", "0") == "1")
+        else:
+            os.makedirs(normalized_path, exist_ok=True)
+            client = chromadb.PersistentClient(path=normalized_path)
         _chroma_clients[normalized_path] = client
     return client
 

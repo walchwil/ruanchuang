@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse
-from fastapi.testclient import TestClient
+from trusted_client import TestClient
 from pydantic import BaseModel
 from run.services.pdf_jobs import PdfJobStore, PdfJobConflict
 from run.services.pdf_derivatives import PdfDerivativeStore
@@ -121,12 +121,16 @@ class PdfHistoryCheck(unittest.TestCase):
             try_deliver_pdf_tree=try_deliver_pdf_tree, replay_pdf_history=replay_pdf_history,
             project_root=str(self.directory), ELITE_IDEAS_DIR=str(self.directory),
             replay_owned_files=lambda *args: None, replay_link_archives=lambda *args: None,
+            replay_legacy_archives=lambda *args: None,
             replay_photo_archives=lambda *args: None, _elite_ideas_image_data_url=lambda *args: "",
             _elite_ideas_image_url=lambda *args: "")
         names = {"JobCreateResp", "JobStatusResp", "create_pdf_job", "get_pdf_job", "get_pdf_job_result", "_run_knowledge_tree_job"}
         if startup: names |= {"_start_elite_history_replay", "_stop_elite_history_replay"}
-        source = ast.parse((ROOT / "run/server.py").read_text(encoding="utf-8"))
+        source = __import__("gateway_route_source").parse_gateway(ROOT)
         selected = ast.Module(body=[node for node in source.body if getattr(node, "name", None) in names], type_ignores=[])
+        from run.api import gateway_schemas
+        namespace.update({name: getattr(gateway_schemas, name) for name in names if hasattr(gateway_schemas, name)})
+        namespace.setdefault("router", namespace["app"])
         exec(compile(selected, str(ROOT / "run/server.py"), "exec"), namespace)
         return app
 

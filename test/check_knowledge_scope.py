@@ -25,7 +25,7 @@ class KnowledgeScopeCheck(unittest.TestCase):
         os.environ["KNOWLEDGE_QUESTION_DIR"] = str(Path(cls.files.name) / "questions")
         os.environ["KNOWLEDGE_TREE_EMBEDDING_MODE"] = "hash"
         os.environ["HF_HUB_OFFLINE"] = "1"
-        from fastapi.testclient import TestClient
+        from trusted_client import TestClient
         from main import app
         from database import engine, SessionLocal, UserInformation
         cls.engine = engine
@@ -134,12 +134,12 @@ class KnowledgeScopeCheck(unittest.TestCase):
 
     def routes(self):
         from fastapi import BackgroundTasks, FastAPI, HTTPException, Response
-        from fastapi.testclient import TestClient
+        from trusted_client import TestClient
         from pydantic import BaseModel, Field
         from learning_qa import LearningQASystem
         from run.services.knowledge_questions import KnowledgeQuestionStore, QuestionCleared, QuestionAnswerPending, _time
         app = FastAPI()
-        namespace = dict(app=app, Optional=Optional, BaseModel=BaseModel, Field=Field, Dict=Dict,
+        namespace = dict(app=app, router=app, Optional=Optional, BaseModel=BaseModel, Field=Field, Dict=Dict,
             List=List, Any=Any, HTTPException=HTTPException, BackgroundTasks=BackgroundTasks, Response=Response, asyncio=asyncio, datetime=datetime,
             QUESTION_JOBS=KnowledgeQuestionStore(Path(self.files.name) / "routes-questions"), QuestionCleared=QuestionCleared,
             QuestionAnswerPending=QuestionAnswerPending, _question_time=_time,
@@ -152,8 +152,11 @@ class KnowledgeScopeCheck(unittest.TestCase):
             "_answer_knowledge_question", "_complete_knowledge_question", "_complete_knowledge_question_analysis",
             "_start_knowledge_index_replay", "_stop_knowledge_index_replay",
             "_start_knowledge_question_replay", "_stop_knowledge_question_replay"}
-        source = ast.parse((ROOT / "run/server.py").read_text(encoding="utf-8"))
+        source = __import__("gateway_route_source").parse_gateway(ROOT)
         namespace["KnowledgeIndexConsumer"] = type("Consumer", (), {"__init__": lambda self, path: None, "run_once": lambda self: None})
+        from run.api import gateway_schemas
+        namespace.update({name: getattr(gateway_schemas, name) for name in names if hasattr(gateway_schemas, name)})
+        namespace.setdefault("router", namespace["app"])
         exec(compile(ast.Module(body=[node for node in source.body if getattr(node, "name", None) in names], type_ignores=[]), str(ROOT / "run/server.py"), "exec"), namespace)
         def create(**kwargs):
             with patch.object(LearningQASystem, "_init_llm_client"):
@@ -165,7 +168,8 @@ class KnowledgeScopeCheck(unittest.TestCase):
         self.factory.start()
         self.addCleanup(self.factory.stop)
         from run.services import knowledge_questions, knowledge_trajectory
-        for module in (knowledge_questions, knowledge_trajectory):
+        from run.services import question_history
+        for module in (knowledge_questions, knowledge_trajectory, question_history):
             transport = patch.object(module, "requests_session_for_url", self.gateway_transport)
             transport.start()
             self.addCleanup(transport.stop)

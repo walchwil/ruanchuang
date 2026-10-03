@@ -40,8 +40,8 @@ def _find_daily_brief_path(*, user_id: int, target_date: str) -> str:
     return find_daily_brief_path(daily_briefs_dir=DAILY_BRIEFS_DIR, user_id=user_id, target_date=target_date)
 
 
-def load_today_handouts(target_date: str = None) -> list[dict]:
-    return load_handouts_from_storage(handout_dir=HANDOUT_DIR, target_date=target_date)
+def load_today_handouts(target_date: str = None, user_id: int | None = None) -> list[dict]:
+    return load_handouts_from_storage(handout_dir=HANDOUT_DIR, target_date=target_date, user_id=user_id)
 
 def _compress_handout(handout: dict) -> str:
     """将单份讲义压缩为简洁的文本摘要，供 LLM 合成简报使用"""
@@ -145,7 +145,7 @@ def generate_daily_briefing(user_id: int, target_date: str = None) -> dict:
     start_time = time.time()
 
     # 1. 加载当天讲义
-    handouts = load_today_handouts(target_date)
+    handouts = load_today_handouts(target_date, user_id=user_id)
     if not handouts:
         raise ValueError(f"{target_date} 没有找到任何讲义文件，请先处理 PDF")
 
@@ -208,66 +208,8 @@ def _learning_db_api_base_url() -> str:
 
 
 def _build_daily_brief_create_payload(payload: dict) -> dict[str, Any]:
-    """将本项目的简报 payload 映射为 Learning_DB API 的 DailyBriefCreate 结构。"""
-
-    user_id = payload.get("user_id")
-
-    posterior_insight = payload.get("posterior_insight")
-    if not isinstance(posterior_insight, str):
-        posterior_insight = str(posterior_insight) if posterior_insight is not None else ""
-    posterior_insight = _truncate_chars(posterior_insight, 100)
-
-    key_concepts = payload.get("key_concepts")
-    if not isinstance(key_concepts, str):
-        key_concepts = str(key_concepts) if key_concepts is not None else ""
-
-    created_at = payload.get("created_at")
-    if isinstance(created_at, str) and created_at.strip():
-        created_at_value: Any = created_at
-    elif isinstance(created_at, datetime):
-        created_at_value = created_at.isoformat()
-    else:
-        created_at_value = datetime.now(timezone.utc).isoformat()
-
-    review_stage = payload.get("review_stage")
-    if not isinstance(review_stage, int):
-        try:
-            review_stage = int(review_stage)
-        except Exception:
-            review_stage = 0
-
-    user_reflect = payload.get("User_reflect")
-    if not isinstance(user_reflect, str):
-        user_reflect = payload.get("user_reflect")
-    if not isinstance(user_reflect, str):
-        user_reflect = ""
-
-    source_handouts_raw = payload.get("source_handouts")
-    source_handouts = _truncate_chars(_normalize_source_handouts(source_handouts_raw), 100)
-
-    origin = payload.get("origin")
-    if origin not in ("SC", "PDF"):
-        origin = "PDF"
-
-    prompt_question = payload.get("prompt_question")
-    if not isinstance(prompt_question, str) or not prompt_question.strip():
-        qs = payload.get("prompt_questions")
-        if isinstance(qs, list):
-            prompt_question = "\n".join([q.strip() for q in qs if isinstance(q, str) and q.strip()])
-        else:
-            prompt_question = ""
-
-    return {
-        "user_id": user_id,
-        "posterior_insight": posterior_insight,
-        "key_concepts": key_concepts,
-        "created_at": created_at_value,
-        "review_stage": review_stage,
-        "User_reflect": user_reflect,
-        "source_handouts": source_handouts,
-        "origin": origin,
-        "prompt_question": prompt_question,
-    }
+    from .briefing_storage import build_daily_brief_create_payload
+    return build_daily_brief_create_payload(payload)
 
 
 def _try_persist_daily_brief_to_learning_db_api(payload: dict) -> int | None:
@@ -332,10 +274,8 @@ def _try_persist_daily_brief_to_learning_db_api(payload: dict) -> int | None:
 
 
 def _truncate_chars(text: str, max_chars: int) -> str:
-    t = (text or "").strip()
-    if len(t) <= max_chars:
-        return t
-    return t[: max_chars - 1] + "…"
+    from .briefing_storage import truncate_chars
+    return truncate_chars(text, max_chars)
 
 
 def generate_prompt_questions(posterior_insight: str, key_concepts: str, count: int = 3) -> list[str]:

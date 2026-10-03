@@ -55,10 +55,10 @@ object PdfBackendPipeline {
      * Emulator 访问本机后端：10.0.2.2
      * 真机访问电脑：改成 http://<电脑局域网IP>:8000
      */
-    const val BASE_URL = "http://10.29.142.138:8001"
+    val BASE_URL = com.example.help_stu_agent.data.net.BackendEndpoints.gateway.trimEnd('/')
 
 
-    private val http = OkHttpClient.Builder()
+    private val http = com.example.help_stu_agent.data.net.AuthenticatedHttp.builder()
         .proxy(Proxy.NO_PROXY)
         .connectTimeout(60, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)

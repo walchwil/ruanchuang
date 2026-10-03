@@ -16,7 +16,7 @@ class KnowledgeIndexApiCheck(unittest.TestCase):
     def setUpClass(cls):
         cls.files = tempfile.TemporaryDirectory(prefix="knowledge-index-", dir=ROOT / "data/test")
         os.environ["DATABASE_URL"] = "sqlite:///" + (Path(cls.files.name) / "index.sqlite").as_posix()
-        from fastapi.testclient import TestClient
+        from trusted_client import TestClient
         from main import app
         from database import engine, SessionLocal, UserInformation
         cls.engine = engine
@@ -110,7 +110,7 @@ class KnowledgeIndexApiCheck(unittest.TestCase):
     def test_domain_transaction_failure_does_not_leave_index_side_effects(self):
         from database import SessionLocal, KnowledgeMap, KnowledgeMapIndexState
         payload = {"user_id": 1, "client_request_id": "rollback", "map_json": {"title": "before"}}
-        with patch("routers.enqueue_map_index", side_effect=OSError("index state cannot persist")):
+        with patch("api.maps.enqueue_map_index", side_effect=OSError("index state cannot persist")):
             with self.assertRaises(OSError): self.client.post("/api/v1/knowledge-maps", json=payload)
         with SessionLocal() as db:
             self.assertEqual(db.query(KnowledgeMap).count(), 0)
@@ -118,7 +118,7 @@ class KnowledgeIndexApiCheck(unittest.TestCase):
         original = self.create()
         job = self.pending()[0]
         for method, changes in (("put", {"map_json": {"title": "new"}}), ("delete", None)):
-            with patch("routers.enqueue_map_index", side_effect=OSError("index state cannot persist")):
+            with patch("api.maps.enqueue_map_index", side_effect=OSError("index state cannot persist")):
                 with self.assertRaises(OSError):
                     if method == "put": self.client.put(f"/api/v1/knowledge-maps/{original['id']}", json=changes)
                     else: self.client.delete(f"/api/v1/knowledge-maps/{original['id']}")

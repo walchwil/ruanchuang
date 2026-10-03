@@ -16,11 +16,12 @@ python DB/migrate.py
 python DB/check_schema.py
 ```
 
-For Compose, set `DATABASE_URL` only in the `learning_api` service. The main
-API talks to it through `LEARNING_DB_API_BASE_URL`; it must not open MySQL
-directly. Set `JWT_SECRET_KEY`, `MYSQL_ROOT_PASSWORD`, and `MYSQL_PASSWORD`
-in the host `.env` before starting Compose; the compose file intentionally
-does not contain reusable database credentials.
+For Compose, set `DATABASE_URL` only in the `learning_api` service. Business
+data is accessed through `LEARNING_DB_API_BASE_URL`. Shared gateway workers may
+use `JOB_DATABASE_URL` exclusively for MySQL job coordination, never business
+queries. Set `JWT_SECRET_KEY`, `LEARNING_DB_INTERNAL_TOKEN`,
+`MYSQL_ROOT_PASSWORD`, and `MYSQL_PASSWORD` in the host `.env`; the compose
+file intentionally contains no reusable credentials.
 
 The SQLite file is a development fallback, not a production replacement for
 MySQL. Use the same ORM schema in both environments and run `DB/check_schema.py`
@@ -28,3 +29,131 @@ before starting the main API.
 
 `DB/Learning_sys` is a legacy snapshot and is not referenced by `compose.yaml`;
 the active relational service is `Learning_DB-master`.
+
+## Authentication and account ownership
+
+Learning API login/register and health checks are public. Private requests
+require a signed, unexpired HS256 bearer token with `user_id` and `sub`.
+The account must still exist and its email must match `sub`. Lists, detail,
+relationships, ORM bulk updates/deletes and foreign references are account
+scoped. Existing records with NULL ownership remain unclaimed.
+
+The gateway verifies the active account through the Learning API using a
+pooled HTTP client. The Learning API is therefore required for logged-in
+operations; an outage returns a retryable 503. Android forwards credentials
+only to the configured backend origins, and refuses to send a pending request
+owned by another account using the current account's token.
+
+Internal workers use `X-Internal-Token`. Give it only to trusted servers.
+Service HTTP requests cannot follow redirects. Raw vector administration and
+legacy direct tree ingestion require this credential. Production requires an
+explicit JWT key; development can persist a private random key in
+`data/development-jwt.key`. Keep keys outside the repository and outside data
+backup archives, in the deployment secret store.
+
+## Coherent backup and safe restore
+
+Backups contain a native SQLite snapshot or a MySQL dump, plus primary server
+files under `data/`, including interrupted unique pending inputs. A SHA-256
+manifest verifies every archived file. Scratch files, lock files, database
+WAL copies and the private development JWT key are excluded. Vectors are
+rebuildable from SQL trees and persisted analysis text; no cloud regeneration
+is needed for committed analysis. Chroma is not included in this archive.
+
+Use the project virtual environment; Windows temporary directories must be on
+D. Stop local writers before `--quiesced`. Compose mode pauses only writers
+that were running and always resumes those services, even if backup fails.
+
+```text
+python DB/backup.py --mode local --quiesced
+python DB/backup.py --mode compose
+python DB/backup.py --verify backups/learning-backup-UTC_TIMESTAMP.tar.gz
+python DB/backup.py --restore backups/learning-backup-UTC_TIMESTAMP.tar.gz --output D:/restore-staging
+```
+
+Restore refuses a nonempty destination. Keep recovered services stopped until
+the relational database and recovered `data/` are paired. For SQLite set
+`DATABASE_URL` to the recovered `database/database.sqlite`. For MySQL create an
+empty database and import recovered `database/database.sql` with the MySQL
+client; use an environment/private option file for credentials. Verify schema,
+account identities and file hashes before switching deployment mounts. Supply
+the original JWT/service secrets from the separate secret store, then start
+services so tree and analysis indexes rebuild. Never restore over a running DB.
+
+### S3 / MinIO and retention
+
+Set `ARCHIVE_S3_*` using `.env.example`. The optional local MinIO profile is
+useful for development; disaster recovery needs a separate host/cloud location.
+
+```text
+docker compose --profile archive up -d archive_store
+python DB/storage_maintenance.py --configure-bucket
+python DB/backup.py --mode compose --upload
+python DB/storage_maintenance.py
+python DB/storage_maintenance.py --apply --remote --keep-daily 14 --keep-weekly 12
+```
+
+Bucket setup enables versioning, AES256 encryption, retirement of noncurrent
+versions after 30 days and aborted multipart cleanup after 7 days. Objects use
+content hashes, are read back after upload and have version-specific receipts.
+`ObjectArchive.restore(receipt, destination)` downloads and verifies bytes
+before publishing a restored backup; then use the restore command above.
+Rotation retains recent and weekly verified backups; local-only backups cannot
+replace the last verified remote backups. It never deletes user facts or
+unknown original media. Unrecognized/corrupt archives need investigation.
+Schedule these CLI commands in the deployment's existing job scheduler after
+its maintenance window; this change does not install an unattended scheduler.
+
+## Shared workers
+
+Single-host workers retain native file locks. Shared mode requires a shared
+`data/` volume that supports cross-host locks, stable `JOB_STORAGE_ROOT`,
+`JOB_DATABASE_URL` and remote Chroma. MySQL named locks coordinate jobs; a
+lost coordinator connection cannot bypass the native file lock. Every host
+must stop writing before a shared backup (`--quiesced` confirms that).
+
+The optional Compose `shared` profile supplies Chroma 1.5.9, matching the
+client. Set `KNOWLEDGE_TREE_CHROMA_HOST=vector_store` and port 8000. Share the
+same SQL service, secrets, durable volume and embedding configuration across
+workers. Nonshared local directories are not a supported multi-host setup.
+Legacy uploads keep their original basename in a unique UUID directory and
+publish only after a streamed, synced write. Disk admission reserves 512 MiB by default; low space rejects new input with
+507 while retaining existing pending work and permitting history reads.
+
+## Historical ownership review
+
+```text
+python DB/legacy_inventory.py
+```
+
+This creates `outputs/legacy_ownership_template.json` with file hashes and
+candidate IDs, but **zero assigned owners**. Bind only independently verified
+original account IDs and emails, then save the reviewed private mapping as
+`data/legacy_ownership.json` (or `LEGACY_ARCHIVE_OWNER_MANIFEST`). The gateway
+replays approved briefs, cards, Elite snapshots/media and screenshot analyses
+with durable receipts. Wrong file hashes, changed accounts and contradictory
+owners are rejected. Existing edited briefs are preserved and deleted IDs are
+not resurrected. Originals are retained. Do not map old numeric IDs to newly
+registered users in a fresh database; restore the original account registry
+or obtain reliable historical ownership evidence first.
+
+The 8002 QA endpoint forwards to the durable gateway. SQL-only completed node
+history is paginated into immutable archives, preserving original request IDs
+where available. SQL outages cannot acknowledge an empty recovered history.
+Learning analysis vector loss is audited and rebuilt from committed text.
+
+## Verification, 2026-10-04
+
+Real MySQL 8.0.43 on isolated localhost:13306: six checks passed for schema
+compatibility/indexes, scoped ownership, receipts/time precision, named locks,
+two-process PDF generation and actual dump/archive/restore/import. SQLite
+backup/restore, hash corruption rejection and safe retention and collision-free uploads: eight checks.
+Authorization: twelve checks; SQL/vector recovery: four; reviewed historical
+imports: five. All local runtimes/downloads/caches are on D. A verified backup
+of the current local SQLite and server data was also created under `backups/`.
+
+Docker Compose configuration validates, but Docker containers, remote S3/MinIO,
+real multi-host volumes and production legacy upgrades have not been exercised.
+The isolated MySQL test process is stopped after validation; it is not a
+production service. The current development SQLite has no restored historical
+account registry. Unknown ownership and Android device acceptance remain open.

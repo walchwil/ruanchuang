@@ -5,8 +5,11 @@ from sqlalchemy.orm import sessionmaker, relationship
 import os
 from datetime import datetime
 from dotenv import load_dotenv
+from fastapi import Request, HTTPException
 
-load_dotenv()  # 加载 .env 文件
+from pathlib import Path
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+load_dotenv(Path(__file__).resolve().parent / ".env")  # Legacy file fills only missing fields.
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 _configured_database_url = os.getenv("DATABASE_URL")
@@ -30,7 +33,8 @@ Base = declarative_base()
 # 用户信息表
 class UserInformation(Base):
     __tablename__ = "user_information"
-    
+    __table_args__ = {"sqlite_autoincrement": True}
+
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(45))
     email = Column(String(45), unique=True, index=True)#邮箱
@@ -38,7 +42,7 @@ class UserInformation(Base):
     gender = Column(Enum('male', 'female'))
     age = Column(Integer)
     current_subject = Column(String(100))
-    
+
     # 关系
     source_documents = relationship("SourceDocument", back_populates="user")
     daily_briefs = relationship("DailyBrief", back_populates="user")
@@ -52,14 +56,14 @@ class UserInformation(Base):
 # 源文档表
 class SourceDocument(Base):
     __tablename__ = "source_documents"
-    
+
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("user_information.id"))
     file_name = Column(Text().with_variant(LONGTEXT(), "mysql"))
     file_path = Column(Text().with_variant(LONGTEXT(), "mysql"))
     upload_date = Column(Date, nullable=False)
     processed_status = Column(Enum('Pending', 'Done', 'Failed'), nullable=False)
-    
+
     # 关系
     user = relationship("UserInformation", back_populates="source_documents")
     knowledge_maps = relationship("KnowledgeMap", back_populates="source_document")
@@ -77,19 +81,19 @@ class SourceDocumentRequest(Base):
 # 每日简报表
 class DailyBrief(Base):
     __tablename__ = "daily_briefs"
-    
+
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("user_information.id"))
     posterior_insight = Column(String(100))
     key_concepts = Column(Text(100))
-    created_at = Column(DateTime)
+    created_at = Column(DateTime, index=True)
     next_review_date = Column(Date)
     review_stage = Column(Integer)
     User_reflect = Column(Text(100))
     source_handouts = Column(String(100))
     origin = Column(Enum('SC','PDF'))
     prompt_question = Column(Text(100))
-    
+
     # 关系
     user = relationship("UserInformation", back_populates="daily_briefs")
     elite_idea_cards = relationship("EliteIdeaCard", back_populates="daily_brief")
@@ -179,14 +183,14 @@ class KnowledgeTreeQuestionRequest(Base):
 # 精英想法卡片表
 class EliteIdeaCard(Base):
     __tablename__ = "elite_idea_cards"
-    
+
     id = Column(Integer, primary_key=True, index=True)
     daily_brief_id = Column(Integer, ForeignKey("daily_briefs.id"))
     origin_concept = Column(String(100)) # 暂时没有用
     meta_idea_name = Column(String(100))
     meta_explanation = Column(String(100))
     create_at = Column(DateTime)
-    
+
     # 关系
     daily_brief = relationship("DailyBrief", back_populates="elite_idea_cards")
     elite_idea_cases = relationship("EliteIdeaCase", back_populates="elite_idea_card")
@@ -195,55 +199,55 @@ class EliteIdeaCard(Base):
 # 精英想法案例表
 class EliteIdeaCase(Base):
     __tablename__ = "elite_idea_cases"
-    
+
     id = Column(Integer, primary_key=True, index=True)
     meta_id = Column(Integer, ForeignKey("elite_idea_cards.id"))
     case_title = Column(String(100))
     case_content = Column(String(100))
     image_path = Column(String(100))
     query_rewrite = Column(Text(100))
-    
+
     # 关系
     elite_idea_card = relationship("EliteIdeaCard", back_populates="elite_idea_cases")
 
 # 外部资源表
 class ExternalResource(Base):
     __tablename__ = "external_resources"
-    
+
     id = Column(Integer, primary_key=True, index=True)
     card_id = Column(Integer, ForeignKey("elite_idea_cards.id"))
     title = Column(String(100))
     url = Column(String(100))
     LLM_context = Column(Text(100))
     source = Column(String(100))
-    
+
     # 关系
     elite_idea_card = relationship("EliteIdeaCard", back_populates="external_resources")
 
 # 用户截图表
 class UserScreenshot(Base):
     __tablename__ = "user_screenshots"
-    
+
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("user_information.id"))
     image_path = Column(String(100))
     vlm_analysis = Column(Text(100))
-    upload_date = Column(Date)
-    
+    upload_date = Column(Date, index=True)
+
     # 关系
     user = relationship("UserInformation", back_populates="user_screenshots")
 
 # 关联简报表
 class AssociationBrief(Base):
     __tablename__ = "association_briefs"
-    
+
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("user_information.id"))
     content = Column(Text(100))
     notes_date = Column(DateTime, ForeignKey("daily_briefs.created_at"))
     screenshot_date = Column(Date, ForeignKey("user_screenshots.upload_date"))
     created_at = Column(DateTime)
-    
+
     # 关系
     user = relationship("UserInformation", back_populates="association_briefs")
 
@@ -263,7 +267,7 @@ class KnowledgeMap(Base):
     summary_ready = Column(Boolean, nullable=False, default=False)
     server_revision = Column(String(64))
     __table_args__ = (Index("idx_maps_user_created_id", "user_id", "created_at", "id"),)
-    
+
     # 关系
     user = relationship("UserInformation", back_populates="knowledge_maps")
     source_document = relationship("SourceDocument", back_populates="knowledge_maps")
@@ -293,7 +297,7 @@ class KnowledgeMapIndexState(Base):
 # 图谱交互日志表
 class MapInteractionLog(Base):
     __tablename__ = "map_interaction_logs"
-    
+
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("user_information.id"))
     source_doc_id = Column(Integer, ForeignKey("source_documents.id"))
@@ -302,7 +306,7 @@ class MapInteractionLog(Base):
     ai_response = Column(Text(100))
     created_at = Column(DateTime)
     is_distilled = Column(Integer)
-    
+
     # 关系
     user = relationship("UserInformation", back_populates="map_interaction_logs")
     source_document = relationship("SourceDocument", back_populates="map_interaction_logs")
@@ -310,7 +314,7 @@ class MapInteractionLog(Base):
 # 学者笔记表
 class ScholarNote(Base):
     __tablename__ = "scholar_notes"
-    
+
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("user_information.id"))
     daily_brief_id = Column(Integer, ForeignKey("daily_briefs.id"))
@@ -318,7 +322,7 @@ class ScholarNote(Base):
     note_content = Column(Text(100))
     created_at = Column(DateTime)
     updated_at = Column(DateTime)
-    
+
     # 关系
     user = relationship("UserInformation", back_populates="scholar_notes")
     daily_brief = relationship("DailyBrief", back_populates="scholar_notes")
@@ -327,7 +331,7 @@ class ScholarNote(Base):
 # 图谱认知快照表
 class MapCognitiveSnapshot(Base):
     __tablename__ = "map_cognitive_snapshots"
-    
+
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("user_information.id"))
     source_doc_id = Column(Integer, ForeignKey("source_documents.id"))
@@ -336,7 +340,7 @@ class MapCognitiveSnapshot(Base):
     path_nodes = Column(JSON)
     version = Column(Integer)
     last_log_id = Column(Integer)
-    
+
     # 关系
     user = relationship("UserInformation", back_populates="map_cognitive_snapshots")
     source_document = relationship("SourceDocument", back_populates="map_cognitive_snapshots")
@@ -344,13 +348,13 @@ class MapCognitiveSnapshot(Base):
 
 class AppUsageLog(Base):
     __tablename__ = "app_usage_logs"
-    
+
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
     user_id = Column(Integer, ForeignKey("user_information.id"))
     start_time = Column(DateTime)          # 本次打开 App 的时间
     end_time = Column(DateTime)            # 本次离开 App 的时间
     duration_seconds = Column(Integer)     # 使用时长（秒）
-    
+
     # 关系
     user = relationship("UserInformation")
 
@@ -450,9 +454,27 @@ class KnowledgeCardSnapshot(Base):
     server_revision = Column(String(64), nullable=True)
 
 
-def get_db():
+def ensure_legacy_parent_indexes():
+    """MySQL requires indexed parent columns before creating legacy date-based FKs."""
+    inspector = inspect(engine)
+    existing = set(inspector.get_table_names())
+    with engine.begin() as connection:
+        for table, column in (("daily_briefs", "created_at"), ("user_screenshots", "upload_date")):
+            if table in existing and not any((index.get("column_names") or [])[:1] == [column]
+                for index in inspector.get_indexes(table)):
+                connection.execute(text(f"CREATE INDEX ix_{table}_{column} ON {table} ({column})"))
+
+
+def get_db(request: Request):
     db = SessionLocal()
     try:
+        owner = getattr(request.state, "user_id", None)
+        if owner is not None:
+            account = db.get(UserInformation, owner)
+            if account is None or account.email != getattr(request.state, "subject", None):
+                raise HTTPException(401, "Account no longer exists")
+            from ownership import scope_session
+            scope_session(db, owner)
         yield db
     finally:
         db.close()

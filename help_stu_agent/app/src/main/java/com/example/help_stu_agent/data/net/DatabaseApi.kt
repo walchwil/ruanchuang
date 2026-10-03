@@ -340,10 +340,11 @@ interface BriefingApi {
 
 
 object PdfRetrofitClient {
-    const val BASE_URL = "http://10.29.238.57:8000/"
+    val BASE_URL = com.example.help_stu_agent.data.net.BackendEndpoints.learning
 
     val api: LearningApi by lazy {
         Retrofit.Builder()
+            .client(com.example.help_stu_agent.data.net.AuthenticatedHttp.client)
             .baseUrl(BASE_URL)
             .addConverterFactory(GsonConverterFactory.create())
             .build()
@@ -352,10 +353,11 @@ object PdfRetrofitClient {
 }
 
 object BriefingRetrofitClient {
-    private const val BASE_URL = "http://10.29.142.138:8001/"
+    private val BASE_URL = com.example.help_stu_agent.data.net.BackendEndpoints.gateway
 
     val api: BriefingApi by lazy {
         Retrofit.Builder()
+            .client(com.example.help_stu_agent.data.net.AuthenticatedHttp.client)
             .baseUrl(BASE_URL)
             .addConverterFactory(GsonConverterFactory.create())
             .build()

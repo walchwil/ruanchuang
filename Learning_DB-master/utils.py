@@ -1,19 +1,13 @@
 import bcrypt
 import hashlib
-import os
+import sys
+from pathlib import Path
 from jose import jwt
 from datetime import datetime, timedelta
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from DB.auth import signing_key
 
-_environment = os.getenv("ENVIRONMENT", "development").lower()
-SECRET_KEY = os.getenv("JWT_SECRET_KEY") or os.getenv("SECRET_KEY")
-if not SECRET_KEY:
-    if _environment in {"production", "prod", "docker"}:
-        raise RuntimeError("JWT_SECRET_KEY must be configured outside development")
-    # 本地开发允许稳定的非生产密钥，避免每次进程重启都使开发 token 失效。
-    # 生产/Compose 环境会在上面的分支强制要求 JWT_SECRET_KEY。
-    SECRET_KEY = hashlib.sha256(
-        f"{os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))}:development".encode("utf-8")
-    ).hexdigest()
+SECRET_KEY = signing_key()
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7  # 7天过期
 

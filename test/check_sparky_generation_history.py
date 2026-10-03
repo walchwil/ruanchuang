@@ -19,7 +19,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from fastapi import BackgroundTasks, FastAPI, HTTPException
-from fastapi.testclient import TestClient
+from trusted_client import TestClient
 from pydantic import BaseModel, Field
 from run.services.sparky_history import generate_owned_link, try_persist_link_archive, replay_link_archives, _active
 
@@ -66,9 +66,12 @@ class SparkyGenerationHistoryCheck(unittest.TestCase):
             "BackgroundTasks": BackgroundTasks, "HTTPException": HTTPException, "asyncio": asyncio,
             "generate_owned_link": generate_owned_link, "try_persist_link_archive": try_persist_link_archive,
             "process_sparklink_brief": generator, "project_root": str(self.root)}
-        source = ast.parse((ROOT / "run/server.py").read_text(encoding="utf-8"))
+        source = __import__("gateway_route_source").parse_gateway(ROOT)
         names = {"SparkLinkBriefRequest", "api_generate_sparklink_brief"}
         extracted = ast.Module(body=[n for n in source.body if getattr(n, "name", None) in names], type_ignores=[])
+        from run.api import gateway_schemas
+        namespace.update({name: getattr(gateway_schemas, name) for name in names if hasattr(gateway_schemas, name)})
+        namespace.setdefault("router", namespace["app"])
         exec(compile(extracted, str(ROOT / "run/server.py"), "exec"), namespace)
         request = {"date_a": "2026-09-01", "date_b": "2026-09-02", "user_id": 1,
             "client_request_id": "owned-job", "force_regen": True, "save_to_file": False, "mock": True}

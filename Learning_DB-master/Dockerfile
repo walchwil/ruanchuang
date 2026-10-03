@@ -1,11 +1,13 @@
 FROM python:3.11
 
-WORKDIR /app
+WORKDIR /app/Learning_DB-master
 
-COPY requirements.txt .
+COPY Learning_DB-master/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY Learning_DB-master/ .
+COPY DB/ /app/DB/
+ENV PYTHONPATH=/app
 
 EXPOSE 8000
 

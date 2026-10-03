@@ -14,9 +14,10 @@ def main() -> int:
         sys.path.insert(0, str(service_root))
     if os.getenv("DATABASE_URL") is None:
         os.environ["DATABASE_URL"] = f"sqlite:///{(root / 'data' / 'learning.db').as_posix()}"
-    from database import Base, engine, ensure_schema_compatibility
+    from database import Base, engine, ensure_schema_compatibility, ensure_legacy_parent_indexes
 
     (root / "data").mkdir(parents=True, exist_ok=True)
+    ensure_legacy_parent_indexes()
     Base.metadata.create_all(bind=engine)
     ensure_schema_compatibility()
     print(f"schema ready: {engine.url.drivername}")

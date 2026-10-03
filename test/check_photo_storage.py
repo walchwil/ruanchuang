@@ -17,7 +17,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.testclient import TestClient
+from trusted_client import TestClient
 from run.services.photo_history import generate_owned_photo, try_persist_photo_archive, replay_photo_archives
 from run.services.screenshot_service import process_screenshot
 import asyncio
@@ -149,7 +149,8 @@ class PhotoStorageCheck(unittest.TestCase):
             "generate_owned_photo": generate_owned_photo, "try_persist_photo_archive": try_persist_photo_archive,
             "process_screenshot": process_screenshot, "extract_all_info_from_screenshot_bytes": analyzer,
             "_try_persist_user_screenshot_to_learning_db": None, "project_root": self.root}
-        parsed = ast.parse((ROOT / "run/server.py").read_text(encoding="utf-8"))
+        parsed = __import__("gateway_route_source").parse_gateway(ROOT)
+        namespace.setdefault("router", namespace["app"])
         exec(compile(ast.Module(body=[n for n in parsed.body if getattr(n, "name", None) == "extract_screenshot_info"], type_ignores=[]), "run/server.py", "exec"), namespace)
         data = {"user_id": 1, "client_request_id": "route-photo", "created_at": "2026-09-01T16:00:00.456Z"}
         with patch("run.services.photo_history.requests_session_for_url", return_value=Session()), TestClient(app) as client:

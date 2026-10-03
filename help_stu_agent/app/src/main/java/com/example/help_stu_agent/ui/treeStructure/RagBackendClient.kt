@@ -114,9 +114,9 @@ internal fun questionReceipt(request: RagChatRequest, data: RagChatResponse, ver
 
 class RagBackendClient(
     // 8001 是统一的 PDF + RAG 网关，问答轨迹会在该入口异步写入 Learning_DB。
-    private val baseUrl: String = "http://10.29.142.138:8001"
+    private val baseUrl: String = com.example.help_stu_agent.data.net.BackendEndpoints.gateway.trimEnd('/')
 ) {
-    private val http = OkHttpClient.Builder()
+    private val http = com.example.help_stu_agent.data.net.AuthenticatedHttp.builder()
         .connectTimeout(60, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)

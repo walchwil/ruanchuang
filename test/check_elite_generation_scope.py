@@ -20,7 +20,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from fastapi import FastAPI, UploadFile, File, Form, Query, BackgroundTasks, HTTPException, Response
-from fastapi.testclient import TestClient
+from trusted_client import TestClient
 from pydantic import BaseModel
 from run.services.upload_service import save_upload
 from run.services.elite_history import owned_filename, scope_payload, replay_owned_files
@@ -60,8 +60,9 @@ class EliteGenerationScopeCheck(unittest.TestCase):
                 requested_handouts.append(kwargs["handout_filename"])
                 return {}
 
+            from run.services.elite_presentation import read_elite_ideas
             namespace = {
-                "app": app, "Optional": Optional, "List": List, "UploadFile": UploadFile, "File": File,
+                "app": app, "read_elite_ideas": read_elite_ideas, "Optional": Optional, "List": List, "UploadFile": UploadFile, "File": File,
                 "Form": Form, "Query": Query, "BackgroundTasks": BackgroundTasks,
                 "HTTPException": HTTPException, "Response": Response, "BaseModel": BaseModel,
                 "os": os, "time": time, "json": json, "uuid": uuid, "datetime": datetime,
@@ -80,8 +81,11 @@ class EliteGenerationScopeCheck(unittest.TestCase):
                 "PdfJobConflict": PdfJobConflict, "handout_to_markdown": lambda body: "",
             }
             names = {"DailyBriefMinimalResponse", "generate_handout", "extract_elite_ideas", "api_get_elite_ideas", "upload_pdf_generate_daily_brief", "_run_handout_job"}
-            source = ast.parse((ROOT / "run/server.py").read_text(encoding="utf-8"))
+            source = __import__("gateway_route_source").parse_gateway(ROOT)
             extracted = ast.Module(body=[node for node in source.body if getattr(node, "name", None) in names], type_ignores=[])
+            from run.api import gateway_schemas
+            namespace.update({name: getattr(gateway_schemas, name) for name in names if hasattr(gateway_schemas, name)})
+            namespace.setdefault("router", namespace["app"])
             exec(compile(extracted, str(ROOT / "run/server.py"), "exec"), namespace)
             with TestClient(app) as client:
                 headers = []
