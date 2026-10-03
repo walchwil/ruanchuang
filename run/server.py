@@ -112,6 +112,7 @@ from run.services.elite_ideas_persistence import (
 )
 from run.services.elite_history import owned_filename, scope_payload, persist_owned_file, replay_owned_files
 from run.services.legacy_archives import replay_legacy_archives
+from run.services.card_reflections import replay_card_reflections
 from run.services.sparky_history import generate_owned_link, try_persist_link_archive, replay_link_archives
 from run.services.photo_history import generate_owned_photo, try_persist_photo_archive, replay_photo_archives
 from run.services.pdf_jobs import PdfJobStore, PdfJobConflict
@@ -133,6 +134,8 @@ from skill.daily_briefing_generator import (
     save_daily_brief_payload,
     to_minimal_daily_brief_response,
     _build_daily_brief_create_payload,
+    _update_briefing_via_llm,
+    generate_prompt_questions,
 )
 from skill.knowledge_tree_generator import process_bytes_to_knowledge_tree
 from skill.sparklink_brief_generator import process_sparklink_brief
@@ -284,6 +287,7 @@ async def _start_elite_history_replay():
                     asyncio.to_thread(replay_link_archives, project_root),
                     asyncio.to_thread(replay_photo_archives, project_root),
                     asyncio.to_thread(replay_legacy_archives, project_root),
+                    asyncio.to_thread(replay_card_reflections, project_root, _update_briefing_via_llm, generate_prompt_questions),
                     asyncio.to_thread(replay_pdf_history, PDF_JOBS),
                     asyncio.to_thread(PDF_DERIVATIVES.replay, _build_daily_brief_create_payload, handout_to_markdown), return_exceptions=True)
                 for result in results:

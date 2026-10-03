@@ -90,7 +90,7 @@ def _kt_get_or_create_session(session_id: str, user_id=None, tree_id=None, map_i
 def knowledge_tree_health():
     with _KT_SESSION_LOCK:
         sessions = len(_KT_QA_SESSIONS)
-    return _kt_create_response(200, "healthy", {"sessions": sessions})
+    return _kt_create_response(200, "healthy", {"sessions": sessions, "cardReflectionVersion": 1})
 
 
 @router.post("/api/v1/documents/add")

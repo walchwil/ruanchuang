@@ -375,3 +375,20 @@ This phase: 13 real-file/SQL/Chroma question checks and 7 primary route/scope
 checks passed; Android 107 JVM checks, zero failures/errors/skips, debug APK
 assembled. Model/HTTP transports were substituted; native Android runtime,
 actual MySQL/deployment and full-app storage curves remain unverified.
+# Exact-card reflections (2026-10-04)
+
+`POST /update_daily_briefing` additionally accepts `card_id`,
+`client_request_id` and `original_json`. Any supplied exact-card field selects
+the new protocol; incomplete requests cannot fall back to date-only updates.
+The gateway preserves metadata and the existing review schedule, checkpoints
+the model body before follow-up questions, and conditionally updates the SQL
+card revision with an atomic receipt. Retries reuse persisted results;
+conflicts/deletions retain original input. The response includes
+`reflection_receipt`, even though the legacy path retains its minimal response.
+
+`data/card_reflections` must be on the existing persistent data volume. Startup
+replays bounded pending work. Deploy Learning_DB's reflection table/internal
+endpoint, then the gateway (`health.cardReflectionVersion=1`), then Android.
+The phone persists input before HTTP and checks capability/receipt before
+retiring its pending task. Native Android and production rollout need acceptance.
+

@@ -132,6 +132,7 @@ class PdfDerivativeCheck(unittest.TestCase):
             PDF_JOBS=PdfJobStore(self.directory / "trees"),
             replay_owned_files=lambda *args: None, replay_link_archives=lambda *args: None,
             replay_legacy_archives=lambda *args: None,
+            replay_card_reflections=lambda *args: None, _update_briefing_via_llm=None, generate_prompt_questions=None,
             replay_photo_archives=lambda *args: None, _elite_ideas_image_data_url=lambda *args: "",
             _elite_ideas_image_url=lambda *args: "", replay_pdf_history=lambda *args: None)
         names = {"DailyBriefMinimalResponse", "generate_handout", "upload_pdf_generate_daily_brief", "_run_handout_job", "_run_pdf_brief_job"}

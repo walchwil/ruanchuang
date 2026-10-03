@@ -34,6 +34,10 @@ class MainActivity : ComponentActivity() {
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) { android.util.Log.w("QuestionSync", "Question recovery deferred", error) }
                 if (userId != null) {
+                    try {
+                        com.example.help_stu_agent.data.sync.CardReflectionQueue.recover(applicationContext, userId)
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (error: Exception) { android.util.Log.w("ReflectionSync", "Reflection recovery deferred", error) }
                     // Re-arm durable work after login/restart, including interruption between Room save and enqueue.
                     runCatching {
                         LearningHistorySyncWorker.enqueue(applicationContext, userId)

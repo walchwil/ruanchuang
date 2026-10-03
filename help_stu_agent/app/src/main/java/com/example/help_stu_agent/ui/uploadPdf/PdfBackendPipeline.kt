@@ -50,6 +50,30 @@ data class PdfUiUpdate(
 )
 
 object PdfBackendPipeline {
+    internal suspend fun deliverCardReflection(task: com.example.help_stu_agent.data.repo.CardReflectionTask): com.example.help_stu_agent.data.net.KnowledgeCardSnapshot = withContext(Dispatchers.IO) {
+        // Probe before calling an old server that would ignore the immutable card identity.
+        http.newCall(Request.Builder().url("${BASE_URL}/knowledge_tree/health").get().build()).execute().use { health ->
+            val data = runCatching { com.google.gson.JsonParser().parse(health.body?.string().orEmpty()).asJsonObject.getAsJsonObject("data") }.getOrNull()
+            if (!health.isSuccessful || data?.get("cardReflectionVersion")?.asInt != 1) {
+                throw java.io.IOException("服务器尚未支持卡片反思恢复，原输入已保存")
+            }
+        }
+        val payload = com.google.gson.JsonObject().apply {
+            addProperty("user_id", task.userId)
+            addProperty("card_id", task.cardId)
+            addProperty("client_request_id", task.requestId)
+            addProperty("user_reflect", task.reflection)
+            addProperty("target_date", task.targetDate)
+            add("original_json", com.google.gson.JsonParser().parse(task.originalJson))
+        }
+        val request = Request.Builder().url("${BASE_URL}/update_daily_briefing")
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
+        http.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) throw java.io.IOException("更新简报失败：HTTP ${response.code}")
+            com.example.help_stu_agent.data.repo.validateReflectionReply(task, body)
+        }
+    }
 
     /**
      * Emulator 访问本机后端：10.0.2.2

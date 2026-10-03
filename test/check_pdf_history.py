@@ -122,6 +122,7 @@ class PdfHistoryCheck(unittest.TestCase):
             project_root=str(self.directory), ELITE_IDEAS_DIR=str(self.directory),
             replay_owned_files=lambda *args: None, replay_link_archives=lambda *args: None,
             replay_legacy_archives=lambda *args: None,
+            replay_card_reflections=lambda *args: None, _update_briefing_via_llm=None, generate_prompt_questions=None,
             replay_photo_archives=lambda *args: None, _elite_ideas_image_data_url=lambda *args: "",
             _elite_ideas_image_url=lambda *args: "")
         names = {"JobCreateResp", "JobStatusResp", "create_pdf_job", "get_pdf_job", "get_pdf_job_result", "_run_knowledge_tree_job"}

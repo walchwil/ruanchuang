@@ -73,11 +73,12 @@ class KnowledgeCardRepository internal constructor(
     suspend fun getById(id: String): KnowledgeCardEntity? = withStorageLock {
         requireSafeId(id)
         val entity = dao.getById(id)
+        var cached: KnowledgeCardEntity? = null
         if (entity != null) {
             if (entity.userId != null && entity.userId != currentUserId()) return@withStorageLock null
-            if (entity.rawJson.isNotBlank()) return@withStorageLock entity
-            readCache(entity)?.let { return@withStorageLock entity.copy(rawJson = it) }
-            if (entity.userId == null) return@withStorageLock entity
+            cached = if (entity.rawJson.isNotBlank()) entity else readCache(entity)?.let { entity.copy(rawJson = it) }
+            if (!entity.serverSynced && cached != null) return@withStorageLock cached
+            if (entity.userId == null) return@withStorageLock cached ?: entity
         }
         val userId = currentUserId() ?: return@withStorageLock entity
         val remote = try {
@@ -85,7 +86,7 @@ class KnowledgeCardRepository internal constructor(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            return@withStorageLock entity
+            return@withStorageLock if (currentUserId() == userId) cached ?: entity else null
         }
         if (currentUserId() != userId || remote.user_id != userId || remote.id != id) return@withStorageLock null
         val restored = mergeSummary(remote, userId)
@@ -93,7 +94,7 @@ class KnowledgeCardRepository internal constructor(
         if (json.isNotBlank()) runCatching { writeCache(id, json) }
         pruneCache()
         pruneMetadata(userId, listOf(id))
-        restored.copy(rawJson = json)
+        restored.copy(rawJson = json.ifBlank { cached?.takeIf { it.serverRevision == remote.server_revision }?.rawJson.orEmpty() })
     }
 
     suspend fun saveNewCard(
@@ -302,6 +303,24 @@ class KnowledgeCardRepository internal constructor(
             }
         }
         dao.pruneSyncedMetadata(userId, 200, protectedIds)
+    }
+
+    internal suspend fun acceptReflection(card: KnowledgeCardSnapshot, task: CardReflectionTask) = withStorageLock {
+        require(card.user_id == task.userId && card.id == task.cardId)
+        val previous = dao.getById(task.cardId)
+        if (previous != null) {
+            require(previous.userId == task.userId)
+            if (!previous.serverSynced && previous.rawJson.isNotBlank() &&
+                Gson().fromJson(previous.rawJson, JsonObject::class.java) != Gson().fromJson(task.originalJson, JsonObject::class.java) &&
+                Gson().fromJson(previous.rawJson, JsonObject::class.java) != card.raw_json) {
+                throw IOException("Newer local card edit retained")
+            }
+        }
+        val json = requireNotNull(card.raw_json).toString()
+        // A late response is persisted into the original account, never the current login.
+        runCatching { writeCache(card.id, json) }
+        dao.upsert(card.toEntity())
+        pruneCache()
     }
 
     suspend fun updateCardJson(id: String, newRawJson: String, source: KnowledgeCardEntity? = null) = withStorageLock {

@@ -7,6 +7,7 @@ from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
 from openai import OpenAI
 from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR
+from .review_schedule import EBBINGHAUS_INTERVALS, advance_review
 from .briefing_storage import (
     find_daily_brief_path,
     load_latest_handout,
@@ -29,7 +30,6 @@ DAILY_BRIEFS_DIR = os.path.join(os.path.dirname(OUTPUT_DIR), "daily_briefs")
 os.makedirs(DAILY_BRIEFS_DIR, exist_ok=True)
 
 # Ebbinghaus 各阶段距下次复习的天数间隔
-EBBINGHAUS_INTERVALS = [1, 2, 4, 7, 15, 30, 60, 120]  # stage 0->1 间隔1天, 依此类推
 
 
 def _normalize_source_handouts(source_handouts: object) -> str:
@@ -723,19 +723,7 @@ def update_daily_briefing(user_id: int, user_reflect: str, target_date: str = No
     updated_content = _update_briefing_via_llm(briefing, user_reflect)
 
     # 3. 更新字段：review_stage 递增（兼容 int/str），next_review_date 若存在则同步更新
-    try:
-        old_stage = int(briefing.get("review_stage", 0))
-    except Exception:
-        old_stage = 0
-    new_stage = old_stage + 1
-
-    # next_review_date 从本次复习日期起算，按新 stage 对应的间隔天数推算
-    # 若已超过最大阶段，保持最大间隔（120天）无限复习
-    today = datetime.now().strftime("%Y-%m-%d")
-    interval = EBBINGHAUS_INTERVALS[min(new_stage, len(EBBINGHAUS_INTERVALS) - 1)]
-    next_review_date = (
-        datetime.strptime(today, "%Y-%m-%d") + timedelta(days=interval)
-    ).strftime("%Y-%m-%d")
+    old_stage, new_stage, next_review_date = advance_review(briefing)
 
     updated_at = datetime.now(timezone.utc).isoformat()
     briefing["posterior_insight"] = updated_content.get("posterior_insight", briefing.get("posterior_insight", ""))
@@ -754,9 +742,6 @@ def update_daily_briefing(user_id: int, user_reflect: str, target_date: str = No
     briefing["User_reflect"] = user_reflect
     # 兼容旧字段名：user_reflect
     briefing["user_reflect"] = user_reflect
-    briefing["review_stage"] = new_stage
-    if "next_review_date" in briefing:
-        briefing["next_review_date"] = next_review_date
     briefing["updated_at"] = updated_at
     briefing["process_time"] = f"{time.time() - start_time:.2f}s"
 

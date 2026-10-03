@@ -64,6 +64,12 @@ fun KnowledgeCardDetailPage(
     val userManager = remember { UserManager(context) }
     val scope = rememberCoroutineScope()
 
+    LaunchedEffect(cardId) {
+        com.example.help_stu_agent.data.sync.CardReflectionQueue.updates.collect { (owner, updatedCard) ->
+            if (updatedCard == cardId && userManager.userIdFlow.first() == owner) refreshTrigger++
+        }
+    }
+
     LaunchedEffect(cardId, refreshTrigger) {
         withContext(Dispatchers.IO) {
             try {
@@ -88,7 +94,11 @@ fun KnowledgeCardDetailPage(
                     }
 
                     // 获取已保存的反思
-                    val existingReflection = dataNode?.optString("user_reflect", "") ?: ""
+                    val pendingReflection = entity.userId?.let { owner ->
+                        com.example.help_stu_agent.data.repo.CardReflectionStorage(context).tasks(owner)
+                            .lastOrNull { it.cardId == cardId }?.reflection
+                    }
+                    val existingReflection = pendingReflection ?: dataNode?.optString("user_reflect", "") ?: ""
 
                     // 👉 优化：仅在首次加载页面时 (refreshTrigger == 0) 才自动填充已有反思。
                     // 这样在点击“更新”并触发刷新后，输入框就能保持清空状态。
@@ -195,33 +205,18 @@ fun KnowledgeCardDetailPage(
                                         val userId = userManager.userIdFlow.first() ?: throw Exception("用户未登录")
                                         val targetDate = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date(s.createdAt))
 
-                                        // 1. 提交到后端并获取返回的 JSON
-                                        val updatedJsonStr = PdfBackendPipeline.updateDailyBriefingCard(
-                                            userId = userId,
-                                            targetDate = targetDate,
-                                            userReflect = reflectionText
-                                        )
-
-                                        // 核心保护逻辑：分析后端返回的数据是否完整
-                                        val updatedJsonObj = runCatching { JSONObject(updatedJsonStr) }.getOrNull()
-
-                                        if (updatedJsonObj != null && (updatedJsonObj.has("key_concepts") || updatedJsonObj.optJSONObject("data")?.has("key_concepts") == true)) {
-                                            // 方案A：后端返回了包含 key_concepts 的完整数据，直接覆盖更新
-                                            repository.updateCardJson(cardId, updatedJsonStr, loadedEntity)
-                                        } else {
-                                            // 方案B：后端只返回了类似 {"status":"success"} 的简单确认
-                                            val oldEntity = repository.getById(cardId) ?: loadedEntity
-                                            if (oldEntity != null) {
-                                                val oldRoot = JSONObject(oldEntity.rawJson)
-                                                val targetNode = oldRoot.optJSONObject("data") ?: oldRoot
-                                                targetNode.put("user_reflect", reflectionText) // 将反思拼接到本地 JSON
-
-                                                repository.updateCardJson(cardId, oldRoot.toString(), oldEntity)
-                                            }
+                                        val original = loadedEntity ?: throw Exception("卡片原始内容尚未恢复")
+                                        if (original.id != cardId || original.userId != userId) throw Exception("卡片账号归属尚未确认")
+                                        val submitted = reflectionText
+                                        val task = withContext(Dispatchers.IO) {
+                                            com.example.help_stu_agent.data.repo.CardReflectionStorage(context).reserve(
+                                                userId, cardId, original.rawJson, submitted, targetDate)
                                         }
-
-                                        // 👉 优化：保存成功后清空文本框，以便展现新的 Placeholder
-                                        reflectionText = ""
+                                        com.example.help_stu_agent.data.sync.CardReflectionQueue.enqueue(context, task)
+                                        if (!com.example.help_stu_agent.data.sync.CardReflectionQueue.deliver(context, userId, task.requestId)) {
+                                            throw Exception("反思已保存，等待原账号联网同步")
+                                        }
+                                        if (reflectionText == submitted) reflectionText = ""
 
                                         // 3. 触发 UI 刷新读取新数据
                                         refreshTrigger++

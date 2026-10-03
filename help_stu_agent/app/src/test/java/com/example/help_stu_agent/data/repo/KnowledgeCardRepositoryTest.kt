@@ -345,6 +345,36 @@ class KnowledgeCardRepositoryTest {
         assertTrue(repository.getCachedJson(id)!!.contains("complete"))
     }
 
+    @Test fun openingConfirmedCardUsesLatestRemoteBodyAndOfflineKeepsCache() = runBlocking {
+        val repository = KnowledgeCardRepository(dao, temporaryFolder.newFolder(), api, storageDispatcher = kotlinx.coroutines.Dispatchers.Unconfined) { 7 }
+        val id = repository.saveNewCard("""{"key_concepts":"first version"}""")
+        remote[id] = remote.getValue(id).copy(server_revision = "another-phone",
+            raw_json = com.google.gson.JsonObject().apply { addProperty("key_concepts", "latest remote") })
+        assertTrue(repository.getById(id)!!.rawJson.contains("latest remote"))
+        offline = true
+        assertTrue(repository.getById(id)!!.rawJson.contains("latest remote"))
+    }
+
+    @Test fun lateReflectionStaysWithOriginalOwnerAndNeverOverwritesNewLocalEdit() = runBlocking {
+        var owner = 7
+        val repository = KnowledgeCardRepository(dao, temporaryFolder.newFolder(), api, storageDispatcher = kotlinx.coroutines.Dispatchers.Unconfined) { owner }
+        val original = """{"key_concepts":"original"}"""
+        val id = repository.saveNewCard(original)
+        val task = CardReflectionStorage(temporaryFolder.newFolder()).reserve(7, id, original, "confusion", "2026-10-01")
+        val result = remote.getValue(id).copy(raw_json = com.google.gson.JsonObject().apply { addProperty("key_concepts", "reflected") }, server_revision = "reflected-version")
+        owner = 8
+        repository.acceptReflection(result, task)
+        assertEquals(7, local.getValue(id).userId)
+        assertNull(repository.getById(id))
+        owner = 7
+        offline = true
+        assertTrue(repository.getById(id)!!.rawJson.contains("reflected"))
+        repository.updateCardJson(id, """{"key_concepts":"new unique local edit"}""")
+        try { repository.acceptReflection(result, task); fail("newer local edit overwritten") } catch (_: IOException) { }
+        assertTrue(local.getValue(id).rawJson.contains("new unique local edit"))
+        assertFalse(local.getValue(id).serverSynced)
+    }
+
     @Suppress("UNCHECKED_CAST")
     private fun <T> proxy(type: Class<T>, handler: (String, Array<out Any?>) -> Any?): T =
         Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, method, args ->

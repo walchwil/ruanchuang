@@ -10,7 +10,9 @@ from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session, defer
 from sqlalchemy.exc import IntegrityError
 
-from database import KnowledgeCardSnapshot, UserInformation, get_db
+from database import KnowledgeCardSnapshot, KnowledgeCardReflectionReceipt, UserInformation, get_db
+import hashlib
+import json
 
 router = APIRouter()
 
@@ -43,6 +45,60 @@ class CardPayload(CardSummary):
 
 class CardCreationReceipt(CardPayload):
     request_version: int = 1
+
+
+class CardReflectionCommit(BaseModel):
+    user_id: int = Field(..., ge=1)
+    client_request_id: str = Field(..., pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    input_sha256: str = Field(..., pattern=r"^[a-f0-9]{64}$")
+    result_sha256: str = Field(..., pattern=r"^[a-f0-9]{64}$")
+    expected_revision: Optional[str] = Field(None, max_length=64)
+    raw_json: dict
+
+
+@router.post("/knowledge-cards/{card_id}/reflection")
+def commit_card_reflection(card_id: str, payload: CardReflectionCommit, db: Session = Depends(get_db)):
+    digest = hashlib.sha256(json.dumps(payload.raw_json, ensure_ascii=False, sort_keys=True,
+        separators=(",", ":")).encode()).hexdigest()
+    if digest != payload.result_sha256:
+        raise HTTPException(422, "Reflection result hash mismatch")
+    key = (payload.user_id, payload.client_request_id)
+    def response(receipt):
+        if receipt.card_id != card_id or receipt.input_sha256 != payload.input_sha256 or receipt.result_sha256 != digest:
+            raise HTTPException(409, "Reflection identity changed")
+        card = db.get(KnowledgeCardSnapshot, card_id)
+        if card is None or card.user_id != payload.user_id:
+            raise HTTPException(410, "Reflected card was deleted")
+        return {"version": 1, "user_id": payload.user_id, "card_id": card_id,
+            "client_request_id": payload.client_request_id, "input_sha256": receipt.input_sha256,
+            "result_sha256": receipt.result_sha256, "applied_revision": receipt.applied_revision,
+            "superseded": card.server_revision != receipt.applied_revision,
+            "card": CardPayload.model_validate(card).model_dump(mode="json")}
+    receipt = db.get(KnowledgeCardReflectionReceipt, key)
+    if receipt is not None: return response(receipt)
+    card = db.get(KnowledgeCardSnapshot, card_id)
+    if card is None or card.user_id != payload.user_id:
+        raise HTTPException(404, "Knowledge card not found")
+    revision = uuid4().hex
+    updated = db.query(KnowledgeCardSnapshot).filter_by(id=card_id, user_id=payload.user_id,
+        server_revision=payload.expected_revision).update(
+            {"raw_json": payload.raw_json, "server_revision": revision}, synchronize_session=False)
+    if updated != 1:
+        db.rollback()
+        # A concurrent replay may have committed the same receipt while this request waited.
+        receipt = db.get(KnowledgeCardReflectionReceipt, key)
+        if receipt is not None: return response(receipt)
+        raise HTTPException(409, "Card changed while reflection was generated; original input retained")
+    receipt = KnowledgeCardReflectionReceipt(user_id=payload.user_id, client_request_id=payload.client_request_id,
+        card_id=card_id, input_sha256=payload.input_sha256, result_sha256=digest, applied_revision=revision)
+    db.add(receipt)
+    try: db.commit()
+    except IntegrityError:
+        db.rollback()
+        receipt = db.get(KnowledgeCardReflectionReceipt, key)
+        if receipt is None: raise
+    db.expire_all()
+    return response(receipt)
 
 
 @router.post("/knowledge-cards/create", response_model=CardCreationReceipt)

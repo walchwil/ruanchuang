@@ -3,6 +3,7 @@ from fastapi import APIRouter
 from pathlib import Path
 import asyncio
 from fastapi import HTTPException, BackgroundTasks
+from fastapi.responses import JSONResponse
 from run.api.gateway_schemas import DailyBriefingRequest, UpdateBriefingRequest, DailyBriefMinimalResponse, SparkLinkBriefRequest
 from run.services.sparky_history import generate_owned_link, try_persist_link_archive
 from skill.daily_briefing_generator import generate_daily_briefing, update_daily_briefing, load_daily_briefing, to_minimal_daily_brief_response
@@ -61,12 +62,20 @@ async def api_update_daily_briefing(request: UpdateBriefingRequest):
     本接口响应体仅返回最小三字段。
     """
     try:
+        if any(value is not None for value in (request.card_id, request.client_request_id, request.original_json)):
+            from run.services.card_reflections import complete_card_reflection
+            from skill.daily_briefing_generator import _update_briefing_via_llm, generate_prompt_questions
+            result = await asyncio.to_thread(complete_card_reflection, request.model_dump(), project_root,
+                _update_briefing_via_llm, generate_prompt_questions)
+            return JSONResponse(result)
         result = update_daily_briefing(
             user_id=request.user_id,
             user_reflect=request.user_reflect,
             target_date=request.target_date,
         )
         return to_minimal_daily_brief_response(payload=result)
+    except HTTPException:
+        raise
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:

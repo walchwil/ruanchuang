@@ -71,4 +71,5 @@ def read_root():
     return {"message": "Welcome to Learning Management System API"}
 
 from DB.auth import secure_routes
-secure_routes(app, public={"/", "/api/v1/login", "/api/v1/register"})
+secure_routes(app, public={"/", "/api/v1/login", "/api/v1/register"},
+    service_only={"/api/v1/knowledge-cards/{card_id}/reflection"})

@@ -126,6 +126,9 @@ class UpdateBriefingRequest(BaseModel):
     user_id: int                  # 用户 ID
     user_reflect: str             # 用户在 App 端输入的补充内容/心得
     target_date: str = None       # 目标日期，默认今天
+    card_id: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    client_request_id: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    original_json: Optional[Dict[str, Any]] = None
 
 
 class ScreenshotBriefAssociationRequest(BaseModel):

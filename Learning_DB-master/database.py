@@ -454,6 +454,17 @@ class KnowledgeCardSnapshot(Base):
     server_revision = Column(String(64), nullable=True)
 
 
+class KnowledgeCardReflectionReceipt(Base):
+    """Keep accepted reflection identities even after later edits or deletions."""
+    __tablename__ = "knowledge_card_reflection_receipts"
+    user_id = Column(Integer, ForeignKey("user_information.id"), primary_key=True)
+    client_request_id = Column(String(64).with_variant(VARCHAR(64, charset="utf8mb4", collation="utf8mb4_bin"), "mysql"), primary_key=True)
+    card_id = Column(String(64).with_variant(VARCHAR(64, charset="utf8mb4", collation="utf8mb4_bin"), "mysql"), nullable=False)
+    input_sha256 = Column(String(64), nullable=False)
+    result_sha256 = Column(String(64), nullable=False)
+    applied_revision = Column(String(64), nullable=False)
+
+
 def ensure_legacy_parent_indexes():
     """MySQL requires indexed parent columns before creating legacy date-based FKs."""
     inspector = inspect(engine)

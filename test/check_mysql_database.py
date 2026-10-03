@@ -175,5 +175,25 @@ store.run(sys.argv[3],generate)
             with pymysql.connect(**{k: v for k, v in config.items() if k != "database"}, autocommit=True) as admin:
                 with admin.cursor() as cursor: cursor.execute(f"DROP DATABASE {recovered_name}")
 
+    def test_reflection_receipt_compare_and_set_retry_and_later_edit(self):
+        from run.services.card_reflections import digest
+        body = {"id": "mysql-reflected-card", "user_id": 1, "created_at": "2026-10-01T00:00:00Z",
+            "raw_json": {"key_concepts": "original"}}
+        card = self.client.post("/api/v1/knowledge-cards", headers=self.headers, json=body).json()
+        result = {"key_concepts": "reflected"}
+        mutation = {"user_id": 1, "client_request_id": "mysql-reflection", "input_sha256": digest(body),
+            "result_sha256": digest(result), "expected_revision": card["server_revision"], "raw_json": result}
+        path = "/api/v1/knowledge-cards/mysql-reflected-card/reflection"
+        self.assertEqual(self.client.post(path, headers=self.headers, json=mutation).status_code, 403)
+        internal = {"X-Internal-Token": os.environ["LEARNING_DB_INTERNAL_TOKEN"]}
+        first = self.client.post(path, headers=internal, json=mutation)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(first.json(), self.client.post(path, headers=internal, json=mutation).json())
+        self.client.post("/api/v1/knowledge-cards", headers=self.headers, json={**body, "raw_json": {"key_concepts": "newer edit"}})
+        replay = self.client.post(path, headers=internal, json=mutation)
+        self.assertEqual(replay.status_code, 200, replay.text)
+        self.assertTrue(replay.json()["superseded"])
+        self.assertEqual(replay.json()["card"]["raw_json"], {"key_concepts": "newer edit"})
+
 
 if __name__ == "__main__": unittest.main()
