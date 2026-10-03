@@ -877,3 +877,9 @@ Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
 - `DELETE /knowledge-tree/sessions/{session_id}` 可带 `archive_session_id`、`archive_map_id`，保留清空之前使用的原作用域。原会话必须与 scoped 会话键或旧 raw 会话一致；清空墓碑保留此信息，使没有 SQL 回答时的清空也能在随后上传地图后追溯。旧参数仍可用。
 
 先部署本服务的增量 schema、新 API 和原信息回传，再部署新网关。新网关仅在服务器确认完整原信息时退休投递待办。移动端节点历史的请求/响应外形保持不变。
+
+### 节点清空后的其他节点读取（2026-10-04）
+
+网关的清空凭据按会话目录保存。连接本地/服务器作用域时，校验凭据后仅向同一节点传播，其他节点的有效凭据直接跳过；坏凭据仍拒绝恢复。修复了清空一个节点后其他节点历史返回 503 的缺陷，不删除课堂轨迹，也不修改本服务的 schema 或 API。
+
+`test/verify_android_question_recovery.ps1` 已通过六个 Android 35 原生阶段：真实断网保存、联网 WorkManager/丢回执重试、跨节点上下文及展示、离线清空、联网清空及其他节点保留、实际卸载重装后重新登录恢复。使用隔离账号/SQLite/真实 JWT HTTP 和实际网关归档链路，模型生成使用固定替身；不构成生产部署、云回答效果、向量入库/召回或 TTFT 验收。

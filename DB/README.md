@@ -235,3 +235,31 @@ This does not constitute production deployment, measured TTFT/recall, Android
 runtime acceptance of this new linked chain, full UI/long-term storage acceptance,
 or historical account-registry recovery. The mobile API shape, Room schema and
 APK are unchanged; earlier Android evidence is recorded separately.
+
+### Node clear isolation and native question acceptance (2026-10-04)
+
+Android acceptance reproduced a gateway defect: after clearing one linked node,
+reading another node failed because clear receipts share a scope directory.
+The gateway now validates each receipt's scope, identity and node, then skips
+valid receipts belonging to other nodes. Clears still propagate only to their
+matching node; corrupt receipts still reject restoration. The regression check
+first failed at this boundary, then all 22 question and 8 gateway/scope checks passed.
+
+`test/verify_android_question_recovery.ps1` passed six separate Android 35
+instrumentation phases against isolated real Learning_DB and gateway HTTP routes:
+disconnected enqueue, actual connected WorkManager retries after a lost committed
+receipt, uploaded-scope context/history, rendered account isolation, disconnected
+clear and actual APK uninstall/reinstall with same-account history restoration.
+The first primary answer was generated once and the other node remained intact
+after clear. Only generation uses fixed substitutes; authentication, SQL, archive
+logic, clients, scheduling and rendered accessibility text are real.
+
+The disposable emulator's system network probes temporarily point to an HTTP 204
+endpoint on the isolated gateway, since default Google probes are unavailable on
+this development network. Android itself validates that route; app constraints
+are unchanged. Settings, APK endpoints and empty fixture app state were restored,
+and helper listeners were confirmed stopped. This proves local test connectivity,
+not public Internet or production network availability. No map index consumer is
+started here, so this acceptance does not measure vector ingestion or retrieval
+recall. Production deployment, cloud answer quality, TTFT, original historical
+accounts and full app capacity/workflow acceptance remain open.
