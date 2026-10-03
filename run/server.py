@@ -521,17 +521,18 @@ async def extract_elite_ideas(
         if user_id is not None:
             if daily_brief_id is not None:
                 from run.services.learning_db import require_owned_record
-                require_owned_record("daily-briefs", daily_brief_id, user_id)
+                await asyncio.to_thread(require_owned_record, "daily-briefs", daily_brief_id, user_id)
             try:
                 owned_filename(handout_filename, user_id, "_handout.json")
             except ValueError as error:
                 raise HTTPException(422, str(error))
             source_file = None
-        result = process_handout_to_elite_ideas(
+        result = await asyncio.to_thread(process_handout_to_elite_ideas,
             source_file=source_file,
             handout_filename=handout_filename,
             save_to_file=True,
             force_regen=force_regen,
+            daily_brief_id=daily_brief_id,
         )
         if not isinstance(result, dict) or not result.get("success"):
             raise HTTPException(status_code=500, detail=str(result.get("error", "Elite Ideas 生成失败")))
@@ -550,22 +551,6 @@ async def extract_elite_ideas(
         out_json_path = result.get("output_json_path")
         if not out_json_path or not os.path.exists(out_json_path):
             raise HTTPException(status_code=500, detail="Elite Ideas 落盘失败：未找到输出 JSON")
-
-        # 可选：把 daily_brief_id 写入落盘 JSON，便于后续直接入库
-        if daily_brief_id is not None:
-            if out_json_path and os.path.exists(out_json_path):
-                try:
-                    with open(out_json_path, "r", encoding="utf-8") as f:
-                        payload = json.load(f)
-                    if isinstance(payload, dict) and isinstance(payload.get("elite_idea_cards"), list):
-                        for c in payload["elite_idea_cards"]:
-                            if isinstance(c, dict):
-                                c["daily_brief_id"] = daily_brief_id
-                        with open(out_json_path, "w", encoding="utf-8") as f:
-                            json.dump(payload, f, ensure_ascii=False, indent=2)
-                except Exception:
-                    # 写入失败不阻断主流程
-                    pass
 
         # best-effort：后台落库，不影响接口返回
         if background_tasks is not None and user_id is None:

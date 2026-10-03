@@ -296,3 +296,30 @@ and the map vector consumer are omitted. This does not prove real selector
 permissions, system reboot, interruption before model-result commit, production
 deployment, long-term app capacity, semantic recall or TTFT. A unique original
 never submitted to any server cannot be recovered after uninstall.
+
+### Elite generation concurrency and atomic archives (2026-10-04)
+
+The Elite HTTP route now runs synchronous generation and owned-brief lookup off
+the event loop. The shared handout generator, including its background caller,
+uses the existing per-output process/native locks and optional MySQL admission.
+Duplicate default requests reuse the committed JSON; unrelated outputs proceed
+independently. Explicit force regeneration and newer-handout invalidation retain
+their original behavior. Primary JSON, cache backfills and Markdown use existing
+atomic writers. Optional daily-brief association is written under the same lock.
+
+`test/check_elite_concurrency.py` covers six checks, including two real Windows
+processes, a concurrent async probe, interrupted serialization, failed replacement,
+cache backfill, association and unsaved/forced generation. Original-source checks
+reproduced the blocked probe, duplicate cloud calls and truncated previous JSON.
+PDF job reads also retry Windows replacement sharing errors twice at 10 ms;
+persistent denial and corrupt JSON still raise. Eight PDF job checks cover that
+behavior and full startup dependencies; six PDF history, two Elite scope and
+twelve authorization checks passed (34 backend checks total).
+
+The PDF native fixture now executes the actual Elite generator's cache/lock/write
+bodies with only cloud/media/search generation substituted. Final five-phase
+Android acceptance passed after these production changes; each derivative was
+generated once and account history/images restored after actual reinstall.
+This does not establish cloud generation quality, production multi-host behavior
+or recall/TTFT. Killing a worker before its first final Elite JSON commit may
+still repeat model work; no new intermediate model checkpoint is claimed.

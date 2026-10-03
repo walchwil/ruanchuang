@@ -20,7 +20,8 @@ from run.services.elite_presentation import read_elite_ideas
 from run.services.pdf_derivatives import PdfDerivativeStore
 from run.services.pdf_history import replay_pdf_history, try_deliver_pdf_tree
 from run.services.pdf_jobs import PdfJobConflict, PdfJobStore
-from skill.briefing_storage import build_daily_brief_create_payload, load_latest_handout, to_minimal_daily_brief_response
+from run.services.sparky_history import _generation_lock, _archive_lock
+from skill.briefing_storage import atomic_write_text, build_daily_brief_create_payload, load_latest_handout, to_minimal_daily_brief_response
 
 
 def attach_pdf_routes(app, directory, audit, audit_lock):
@@ -73,17 +74,32 @@ def attach_pdf_routes(app, directory, audit, audit_lock):
         if Path(str(path)).resolve() != image.resolve(): return ""
         return "data:image/png;base64," + base64.b64encode(image.read_bytes()).decode()
 
-    def elite(*, handout_filename, **kwargs):
-        output = ideas / (handout_filename.removesuffix("_handout.json") + "_elite_ideas_db.json")
-        if not output.exists():
-            if not (derivatives.handouts / handout_filename).is_file(): raise FileNotFoundError(handout_filename)
-            record("elite")
-            _atomic_write_json(str(output), {"elite_idea_cards": [{"card_index": i,
+    def extract_elite(text, **kwargs):
+        record("elite")
+        return "Native generated ideas"
+
+    def build_elite(text):
+        return {"elite_idea_cards": [{"card_index": i,
                 "meta_idea_name": f"Native generated idea {i}", "meta_explanation": "Native PDF idea body",
                 "origin_concept": "Native lecture", "created_at": datetime.now(timezone.utc).isoformat()} for i in range(2)],
                 "elite_idea_cases": [{"card_index": i, "case_title": f"Native case {i}-{j}",
-                    "case_content": "Native generated case body", "image_path": str(image)} for i in range(2) for j in range(2)]})
-        return {"success": True, "output_json_path": str(output)}
+                    "case_content": "Native generated case body", "image_path": str(image)} for i in range(2) for j in range(2)]}
+
+    # Exercise the actual shared Elite cache, locks and writes; only cloud work is substituted.
+    os.environ.update(ELITE_IDEAS_DISABLE_SG="1", ELITE_IDEAS_DISABLE_LLM="0")
+    elite_names = {"process_handout_to_elite_ideas", "_process_handout_to_elite_ideas",
+        "_resolve_handout_path", "_base_name_from_handout_path", "_handout_to_text"}
+    elite_source = ast.parse((root / "skill/elite_ideas_extractor.py").read_text(encoding="utf-8"))
+    elite_namespace = dict(os=os, time=time, json=json, Path=Path,
+        HANDOUT_DIR=str(derivatives.handouts), PROJECT_ROOT=str(data), ELITE_IDEAS_OUTPUT_DIR=str(ideas),
+        _generation_lock=_generation_lock, _archive_lock=_archive_lock, _atomic_write_json=_atomic_write_json,
+        atomic_write_text=atomic_write_text, extract_elite_ideas=extract_elite, build_db_aligned_payload=build_elite,
+        _should_generate_elite_ideas_images=lambda: False, _maybe_generate_images_for_cards=lambda **kwargs: None,
+        _maybe_generate_images_for_cases=lambda **kwargs: None)
+    selected_elite = [node for node in elite_source.body if getattr(node, "name", None) in elite_names]
+    if {node.name for node in selected_elite} != elite_names: raise RuntimeError("Actual Elite generator inventory changed")
+    exec(compile(ast.Module(body=selected_elite, type_ignores=[]), str(root / "skill/elite_ideas_extractor.py"), "exec"), elite_namespace)
+    elite = elite_namespace["process_handout_to_elite_ideas"]
 
     def noop(*args, **kwargs): pass
 

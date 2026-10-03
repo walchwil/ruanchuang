@@ -15,6 +15,10 @@ import requests
 import fitz  # PyMuPDF
 from openai import OpenAI
 from datetime import datetime
+from pathlib import Path
+from run.services.sparky_history import _generation_lock, _archive_lock
+from run.services.elite_ideas_persistence import _atomic_write_json
+from .briefing_storage import atomic_write_text
 from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR
 
 
@@ -836,15 +840,38 @@ def process_handout_to_elite_ideas(
     save_to_file: bool = True,
     output_dir: str = ELITE_IDEAS_OUTPUT_DIR,
     force_regen: bool = False,
+    daily_brief_id: int | None = None,
 ) -> dict:
     """从已落盘讲义中提取 Elite Ideas，并生成 DB 对齐结构。
 
     具备缓存机制：若已存在对应的 *_elite_ideas_db.json 且结构完整（>=2 cards），则直接复用。
     """
 
-    start_time = time.time()
-
     handout_path = _resolve_handout_path(source_file=source_file, handout_filename=handout_filename)
+    base_name = _base_name_from_handout_path(handout_path)
+    archive = Path(output_dir, f"{base_name}_elite_ideas_db.json").resolve()
+    # Background generation and HTTP retries must share the same output/cache boundary.
+    with _generation_lock(str(archive)), _archive_lock(archive):
+        result = _process_handout_to_elite_ideas(handout_path=handout_path,
+            max_tokens=max_tokens, temperature=temperature, save_to_file=save_to_file,
+            output_dir=output_dir, force_regen=force_regen)
+        if daily_brief_id is not None and result.get("success") and save_to_file:
+            payload = result.get("db_aligned_payload")
+            if isinstance(payload, dict) and isinstance(payload.get("elite_idea_cards"), list):
+                for card in payload["elite_idea_cards"]:
+                    if isinstance(card, dict):
+                        card["daily_brief_id"] = daily_brief_id
+                # Preserve best-effort association, without exposing a truncated archive or racing regeneration.
+                try:
+                    _atomic_write_json(result["output_json_path"], payload)
+                except OSError:
+                    pass
+        return result
+
+
+def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
+                                  save_to_file, output_dir, force_regen):
+    start_time = time.time()
     base_name = _base_name_from_handout_path(handout_path)
 
     output_json_path = os.path.join(output_dir, f"{base_name}_elite_ideas_db.json")
@@ -900,8 +927,7 @@ def process_handout_to_elite_ideas(
                             _maybe_generate_images_for_cases(base_name=base_name, cases=cases)
 
                         if need_backfill_cards or need_backfill_cases:
-                            with open(output_json_path, "w", encoding="utf-8") as wf:
-                                json.dump(cached, wf, ensure_ascii=False, indent=2)
+                            _atomic_write_json(output_json_path, cached)
                 except Exception:
                     pass
 
@@ -964,8 +990,7 @@ def process_handout_to_elite_ideas(
                                         memo[concept] = result
                                         c["search_and_generate"] = result
 
-                                    with open(output_json_path, "w", encoding="utf-8") as wf:
-                                        json.dump(cached, wf, ensure_ascii=False, indent=2)
+                                    _atomic_write_json(output_json_path, cached)
                 except Exception:
                     pass
 
@@ -1117,16 +1142,15 @@ def process_handout_to_elite_ideas(
 
         os.makedirs(output_dir, exist_ok=True)
         try:
-            with open(output_md_path, "w", encoding="utf-8") as f:
-                f.write(f"# {base_name} - Elite Ideas 挖掘\n\n")
-                f.write(f"**生成时间**: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-                f.write(elite_ideas_content)
+            atomic_write_text(output_md_path,
+                f"# {base_name} - Elite Ideas 挖掘\n\n"
+                f"**生成时间**: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+                + elite_ideas_content)
         except Exception:
             output_md_path = None
 
         try:
-            with open(output_json_path, "w", encoding="utf-8") as f:
-                json.dump(db_aligned_payload, f, ensure_ascii=False, indent=2)
+            _atomic_write_json(output_json_path, db_aligned_payload)
         except Exception:
             output_json_path = None
 
