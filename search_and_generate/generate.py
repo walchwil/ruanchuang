@@ -3,6 +3,73 @@ try:
 except ImportError:  # 兼容：直接运行脚本
     from api import get_qwen_client
 
+import json
+import re
+import requests
+from bs4 import BeautifulSoup
+
+
+def extract_keywords_from_report(report_text):
+    """Extract GitHub-friendly technical keywords from a daily brief."""
+    if not report_text:
+        return []
+
+    client = get_qwen_client()
+    if not client:
+        return []
+
+    prompt = f"""分析以下每日简报，提取5-8个适合GitHub仓库搜索的关键词。
+
+每日简报内容：
+{report_text}
+
+要求：
+1. 提取技术术语、框架、工具、概念名称
+2. 优先提取英文关键词（GitHub搜索效果更好）
+3. 仅输出JSON数组格式，不要其他文字
+
+输出："""
+    try:
+        response = client.chat.completions.create(
+            model="qwen-plus",
+            messages=[
+                {"role": "system", "content": "你是技术关键词提取助手。"},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.3,
+            max_tokens=200,
+        )
+        text = (response.choices[0].message.content or "").strip()
+        try:
+            keywords = json.loads(text)
+        except json.JSONDecodeError:
+            match = re.search(r"\[.*\]", text, re.DOTALL)
+            keywords = json.loads(match.group()) if match else []
+        return keywords if isinstance(keywords, list) else []
+    except Exception as exc:
+        print(f"关键词提取失败: {exc}")
+        return []
+
+
+def fetch_page_content(url, timeout=10):
+    """Fetch readable text from a web page for the search pipeline."""
+    try:
+        response = requests.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        response.encoding = response.apparent_encoding
+        soup = BeautifulSoup(response.text, "html.parser")
+        for tag in soup(["script", "style", "nav", "header", "footer"]):
+            tag.decompose()
+        lines = (line.strip() for line in soup.get_text().splitlines())
+        return " ".join(line for line in lines if line) or None
+    except Exception as exc:
+        print(f"抓取失败: {exc}")
+        return None
+
 
 
 def generate_expansion(concept, search_results=None):
