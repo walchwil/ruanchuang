@@ -1,4 +1,25 @@
+# 本机密钥/环境配置（不入库）
+.env
+.env.*
+!.env.example
+
+# 密钥类配置（skill/config.py 现已是 secret-free 的 env 入口；可留可提交）
 config.py
+
 .venv/
 __pycache__/
 .vscode/
+data/*.db
+data/*.db-*
+# ChromaDB is runtime vector storage; keep it out of source control.
+chroma_db/
+
+# Local Android build toolchains (kept on D: for local compilation only).
+/.gradle-home/
+/.jdk/
+/android-sdk/
+
+# Local verification output and repair snapshots are not source files.
+/data/test/
+/_python_*_backup_*/
+/outputs/

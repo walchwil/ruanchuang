@@ -4,17 +4,23 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        # 默认不安装 KnowledgeTree/Chroma 依赖（更贴近原项目的默认启动方式，也能避免拉取巨大的 torch）。
-        # 如果你需要 KnowledgeTree 相关接口能力，把 0 改为 1（首次构建会比较久）。
-        INSTALL_KNOWLEDGE_TREE_DEPS: "0"
+        # KnowledgeTree recovery/querying needs Chroma and the configured semantic embedding model.
+        INSTALL_KNOWLEDGE_TREE_DEPS: "1"
     ports:
       - "8001:8001"
     environment:
       # 主服务会调用 Learning_DB 的 REST API；在容器网络中不能用 localhost
       LEARNING_DB_API_BASE_URL: "http://learning_api:8000/api/v1"
+      LEARNING_DB_INTERNAL_TOKEN: "${LEARNING_DB_INTERNAL_TOKEN:-}"
 
       # ChromaDB 默认用相对路径 ./chroma_db；这里显式指到容器内持久化目录
       KNOWLEDGE_TREE_CHROMA_PATH: "/app/chroma_db"
+      # 可选 hash（离线 smoke test）；生产环境留空以使用 SentenceTransformer
+      KNOWLEDGE_TREE_EMBEDDING_MODE: "${KNOWLEDGE_TREE_EMBEDDING_MODE:-}"
+      # 冷启动时从 Learning_DB 恢复最近问题；失败会自动退回内存会话
+      KNOWLEDGE_TREE_HYDRATE_TRAJECTORY: "${KNOWLEDGE_TREE_HYDRATE_TRAJECTORY:-1}"
+      # 额外的 LLM 查询改写默认关闭，避免在最终回答前增加一次模型调用
+      KNOWLEDGE_TREE_ENABLE_LLM_REWRITE: "${KNOWLEDGE_TREE_ENABLE_LLM_REWRITE:-0}"
 
       # 若你需要离线运行（不调用外部大模型），取消注释：
       # CHAT_DISABLE_LLM: "1"
@@ -33,24 +39,25 @@ services:
       - ./chroma_db:/app/chroma_db
 
     depends_on:
-      - learning_api
+      learning_api:
+        condition: service_healthy
 
   learning_db:
     image: mysql:8.0
     restart: unless-stopped
     environment:
-      MYSQL_DATABASE: Learning_DB
-      MYSQL_ROOT_PASSWORD: rootpassword
-      MYSQL_USER: appuser
-      MYSQL_PASSWORD: password
+      MYSQL_DATABASE: "${MYSQL_DATABASE:-Learning_DB}"
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env before starting compose}"
+      MYSQL_USER: "${MYSQL_USER:-appuser}"
+      MYSQL_PASSWORD: "${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env before starting compose}"
     ports:
       - "3306:3306"
     volumes:
       - ./Learning_DB-master/Learning_DB.sql:/docker-entrypoint-initdb.d/init.sql:ro
       - mysql_data:/var/lib/mysql
-    command: --default-authentication-plugin=mysql_native_password
+    command: --default-authentication-plugin=mysql_native_password --max-allowed-packet=64M
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-prootpassword"]
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$${MYSQL_ROOT_PASSWORD}\""]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -63,8 +70,18 @@ services:
     ports:
       - "8000:8000"
     environment:
-      DATABASE_URL: "mysql+pymysql://appuser:password@learning_db:3306/Learning_DB"
+      DATABASE_URL: "mysql+pymysql://${MYSQL_USER:-appuser}:${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env before starting compose}@learning_db:3306/${MYSQL_DATABASE:-Learning_DB}"
       ENVIRONMENT: "docker"
+      # 从宿主机 .env 注入，避免把 JWT 签名密钥写进镜像或仓库
+      JWT_SECRET_KEY: "${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env before starting compose}"
+      LEARNING_DB_INTERNAL_TOKEN: "${LEARNING_DB_INTERNAL_TOKEN:-}"
+      DB_STARTUP_MAX_RETRIES: "30"
+      DB_STARTUP_RETRY_SECONDS: "2"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     depends_on:
       learning_db:
         condition: service_healthy
