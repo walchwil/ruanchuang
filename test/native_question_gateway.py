@@ -13,7 +13,7 @@ workflow = sys.argv[2] if len(sys.argv) > 2 else "question"
 resume = "--resume" in sys.argv[3:]
 marker = directory / "native-fixture.json"
 proof = {"version": 1, "workflow": workflow}
-if workflow not in {"question", "pdf", "photo"} or directory.drive.upper() != "D:" or not directory.is_relative_to((ROOT / "data/test").resolve()):
+if workflow not in {"question", "pdf", "photo", "recommendation"} or directory.drive.upper() != "D:" or not directory.is_relative_to((ROOT / "data/test").resolve()):
     raise RuntimeError("Use a fresh gateway fixture under D: project test storage")
 if resume:
     if not marker.is_file() or json.loads(marker.read_text()) != proof: raise RuntimeError("Cannot resume an unproved native fixture")
@@ -115,7 +115,11 @@ if workflow == "pdf":
 elif workflow == "photo":
     from native_photo_routes import attach_photo_routes
     attach_photo_routes(app, directory, audit, audit_lock)
-secure_routes(app, public={"/native/health", "/native/connectivity"}, gateway=True, principal_validator=validate_principal)
+elif workflow == "recommendation":
+    from native_recommendation_routes import attach_recommendation_routes
+    attach_recommendation_routes(app, directory, audit, audit_lock)
+secure_routes(app, public={"/native/health", "/native/connectivity"}, gateway=True,
+    service_only={"/native/recommendation-control"}, principal_validator=validate_principal)
 app.add_event_handler("shutdown", close_principal_client)
 
 

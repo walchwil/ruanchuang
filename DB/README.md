@@ -441,3 +441,44 @@ historical ownership, true device change or whole-app capacity. Server originals
 and pending inputs are retained; remote multi-host storage and classroom metrics
 remain open. A separate hardcoded recommendation address found during the scan
 still needs its own request/presentation review.
+
+### Recommendation ownership and actual account presentation (2026-10-04)
+
+The recommendation page now uses BackendEndpoints.gateway. Its
+body/loading/error state belongs to the current account and is dropped on
+logout. HTTP responses close deterministically; non-2xx and invalid JSON cannot
+become recommendation content, coroutine cancellation propagates, and the body
+is no longer logged. Existing page layout, gesture, request and ranking are kept.
+
+Recommendation file discovery and the final selected-file read now require an
+explicit integer user_id matching the authenticated account. A matching filename
+alone cannot authorize another account's body. Unknown, malformed, boolean-owner
+and mismatched files remain on disk and are omitted from derived recommendations.
+Three actual route/ranking/JWT checks passed after reproducing two failures in
+the original implementation. Twelve authorization checks also passed.
+
+```powershell
+./test/verify_android_workflow_recovery.ps1 -Workflow recommendation
+```
+
+All three phases passed using real JWT/SQL login, DataStore, Compose, HTTP,
+recommendation files and the unchanged algorithm. The fixture delays a real
+account-2 response until the page has switched back to account 1; releasing it
+cannot replace account-1 content. Logout hides private text. Shaped 503 bodies
+and malformed JSON show the existing failure state, with no old content.
+Actual uninstall/reinstall clears the session and same-account login retrieves
+the recommendation again. Fault controls are fixture-only service-authenticated
+routes. Two preceding failed native runs corrected rendered-state waiting and
+the test's assumption that resaving the same account would reload an error page;
+the product gains no automatic retry behavior.
+
+The first default restoration in this stage executed 120 JVM checks with zero
+failures/errors/skips; later restorations reused those unchanged results. Both
+APKs build; latest default APK SHA-256 is
+`F65AE87F80BEB4B6B00827F82D4B72272884BD52E04FEFB8BC117169ACCF29C8`.
+Default endpoints/probes were restored, fixture ports stopped and emulator closed.
+No schema, original records, model calls, downloads or production deployment
+changed. Recommendations still read server brief files; SQL-only recommendation
+recovery and real browsing-log inputs remain separate work. Full goal acceptance
+still requires historical accounts, deployment, remote storage, full workflows,
+capacity, semantic recall and TTFT.

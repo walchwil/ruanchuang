@@ -1,4 +1,4 @@
-param([string]$Serial = 'emulator-5554', [ValidateSet('question','pdf','photo')][string]$Workflow = 'question')
+param([string]$Serial = 'emulator-5554', [ValidateSet('question','pdf','photo','recommendation')][string]$Workflow = 'question')
 $ErrorActionPreference = 'Stop'
 $workspace = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if ((Split-Path -Qualifier $workspace) -ne 'D:' -or $Serial -notmatch '^emulator-\d+$') { throw 'Use a disposable emulator and D: storage' }
@@ -24,6 +24,7 @@ $testMethod = switch ($Workflow) {
     'question' { 'com.example.help_stu_agent.QuestionRecoveryRuntimeTest#offlineQueueLinkedHistoryClearAndRealReinstall' }
     'pdf' { 'com.example.help_stu_agent.PdfRecoveryRuntimeTest#offlinePdfSurvivesProcessAndServerRestartAndReinstall' }
     'photo' { 'com.example.help_stu_agent.PhotoRecoveryRuntimeTest#offlinePhotoSurvivesDeviceAndServerRestartAndReinstall' }
+    'recommendation' { 'com.example.help_stu_agent.RecommendationRuntimeTest#renderedRecommendationFollowsAccountAndRejectsFailedOrLateResponses' }
 }
 $helpers = @()
 $profileAttempted = $false
@@ -59,7 +60,7 @@ function Set-Network([bool]$Connected) {
 function Invoke-Phase([string]$Phase) {
     Write-Output "$Workflow acceptance: $Phase"
     $result = & $adb -s $Serial shell am instrument -w -r -e class $testMethod `
-        -e questionPhase $Phase -e pdfPhase $Phase -e photoPhase $Phase com.example.help_stu_agent.test/androidx.test.runner.AndroidJUnitRunner
+        -e questionPhase $Phase -e pdfPhase $Phase -e photoPhase $Phase -e recommendationPhase $Phase com.example.help_stu_agent.test/androidx.test.runner.AndroidJUnitRunner
     $runnerExit = $LASTEXITCODE
     $result | Tee-Object -FilePath $log -Append
     if ($runnerExit -ne 0 -or ($result -join "`n") -notmatch '(?m)^OK \(1 test\)\r?$') { throw "Native $Workflow phase $Phase failed; inspect $log" }
@@ -113,6 +114,9 @@ try {
     Set-Content -LiteralPath $log -Value ''
     Set-Network $true
     Invoke-Phase 'login'
+    if ($Workflow -eq 'recommendation') {
+        Invoke-Phase 'online'
+    } else {
     Set-Network $false
     Invoke-Phase 'offline'
     if ($Workflow -eq 'photo') {
@@ -175,6 +179,7 @@ try {
         if (@($history).Count -ne 1 -or @($recoveryAudit.photo_calls).Count -ne 1 -or $recoveryAudit.photo_starts -ne 2) { throw 'Photo history was lost or committed analysis repeated across gateway restart' }
         Set-Network $true
         Invoke-Phase 'online'
+    }
     }
     Remove-Installation
     Install-Artifacts

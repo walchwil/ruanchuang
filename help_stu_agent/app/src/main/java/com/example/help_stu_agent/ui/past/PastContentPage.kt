@@ -25,12 +25,14 @@ import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import com.example.help_stu_agent.data.local.UserManager
+import com.example.help_stu_agent.data.net.AuthenticatedHttp
+import com.example.help_stu_agent.data.net.BackendEndpoints
 
 @Serializable
 data class RecommendBrief(
@@ -40,17 +42,20 @@ data class RecommendBrief(
 )
 
 suspend fun fetchRecommendation(userId: Int): RecommendBrief? = withContext(Dispatchers.IO) {
-    val url = "http://10.29.142.138:8001/recommend?user_id=$userId&limit=1"
+    val url = "${BackendEndpoints.gateway}recommend?user_id=$userId&limit=1"
 
-    val client = com.example.help_stu_agent.data.net.AuthenticatedHttp.client
+    val client = AuthenticatedHttp.client
     val request = Request.Builder().url(url).build()
 
     try {
-        val response = client.newCall(request).execute()
-        val jsonStr = response.body?.string() ?: return@withContext null
-        Log.d("RecommendAPI", "成功拿到 JSON (UserID: $userId): $jsonStr")
-        val jsonParser = Json { ignoreUnknownKeys = true }
-        jsonParser.decodeFromString<RecommendBrief>(jsonStr)
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return@withContext null
+            val jsonStr = response.body?.string() ?: return@withContext null
+            val jsonParser = Json { ignoreUnknownKeys = true }
+            jsonParser.decodeFromString<RecommendBrief>(jsonStr)
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
     } catch (e: Exception) {
         Log.e("RecommendAPI", "请求失败", e)
         null
@@ -67,14 +72,13 @@ fun PastContentPage(
     var overscrollY by remember { mutableFloatStateOf(0f) }
     var hasTriggeredBack by remember { mutableStateOf(false) }
 
-    // === 网络数据状态 ===
-    var briefData by remember { mutableStateOf<RecommendBrief?>(null) }
-    var isLoading by remember { mutableStateOf(true) }
-    var isError by remember { mutableStateOf(false) }
-
     val context = LocalContext.current
     val userManager = remember { UserManager(context) }
     val currentUserId by userManager.userIdFlow.collectAsState(initial = null)
+
+    var briefData by remember(currentUserId) { mutableStateOf<RecommendBrief?>(null) }
+    var isLoading by remember(currentUserId) { mutableStateOf(currentUserId != null) }
+    var isError by remember(currentUserId) { mutableStateOf(false) }
 
     LaunchedEffect(currentUserId) {
         currentUserId?.let { userId ->
