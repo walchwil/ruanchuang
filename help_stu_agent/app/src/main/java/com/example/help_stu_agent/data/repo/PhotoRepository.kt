@@ -321,7 +321,7 @@ class PhotoRepository internal constructor(
                 .addFormDataPart("user_id", row.userId.toString()).addFormDataPart("client_request_id", requireNotNull(row.stableId))
                 .addFormDataPart("created_at", Instant.ofEpochMilli(row.createdAt).toString())
                 .addFormDataPart("file", row.fileName, file.asRequestBody("application/octet-stream".toMediaType())).build()
-            val request = Request.Builder().url("http://10.29.142.138:8001/extract_screenshot_info").post(body).build()
+            val request = Request.Builder().url(com.example.help_stu_agent.data.net.BackendEndpoints.gateway + "extract_screenshot_info").post(body).build()
             return client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) throw IOException("Photo upload failed: ${response.code}")
                 Gson().fromJson(response.body?.string() ?: throw IOException("Empty analysis response"), JsonObject::class.java)
