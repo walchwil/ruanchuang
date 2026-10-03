@@ -1,0 +1,149 @@
+param([string]$Serial = 'emulator-5554', [ValidateSet('question','pdf')][string]$Workflow = 'question')
+$ErrorActionPreference = 'Stop'
+$workspace = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if ((Split-Path -Qualifier $workspace) -ne 'D:' -or $Serial -notmatch '^emulator-\d+$') { throw 'Use a disposable emulator and D: storage' }
+$env:JAVA_HOME = Join-Path $workspace '.jdk/dist/jdk-17.0.20.1+1'
+$env:ANDROID_HOME = Join-Path $workspace 'android-sdk'
+$env:ANDROID_USER_HOME = Join-Path $workspace '.android'
+$env:ANDROID_AVD_HOME = Join-Path $workspace '.android/avd'
+$env:GRADLE_USER_HOME = Join-Path $workspace '.gradle-home'
+$env:TEMP = Join-Path $workspace 'data/test'
+$env:TMP = $env:TEMP
+$env:PYTHONPYCACHEPREFIX = Join-Path $env:TEMP 'pycache'
+$env:PYTHONWARNINGS = 'ignore'
+$adb = Join-Path $env:ANDROID_HOME 'platform-tools/adb.exe'
+$gradle = Join-Path $env:GRADLE_USER_HOME 'gradle-dist/gradle-9.1.0/bin/gradle.bat'
+$python = Join-Path $workspace '.venv/Scripts/python.exe'
+if ((& $adb -s $Serial get-state) -ne 'device' -or $LASTEXITCODE -ne 0) { throw 'Start the disposable emulator first' }
+foreach ($port in 18000,18001) {
+    if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) { throw "Test port $port is occupied" }
+}
+$directory = Join-Path $env:TEMP ('native-' + $Workflow + '-' + [Guid]::NewGuid().ToString('N'))
+$log = Join-Path $env:TEMP ('android-' + $Workflow + '-recovery.log')
+$testMethod = if ($Workflow -eq 'question') { 'com.example.help_stu_agent.QuestionRecoveryRuntimeTest#offlineQueueLinkedHistoryClearAndRealReinstall' } else { 'com.example.help_stu_agent.PdfRecoveryRuntimeTest#offlinePdfSurvivesProcessAndServerRestartAndReinstall' }
+$helpers = @()
+$profileAttempted = $false
+$probeSettings = @{}
+foreach ($key in 'captive_portal_http_url','captive_portal_https_url','captive_portal_use_https') {
+    $probeSettings[$key] = (& $adb -s $Serial shell settings get global $key).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "Cannot read emulator probe setting $key" }
+}
+$artifacts = @('app/build/outputs/apk/debug/app-debug.apk', 'app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk')
+function Install-Artifacts {
+    foreach ($artifact in $artifacts) {
+        & $adb -s $Serial install -r $artifact
+        if ($LASTEXITCODE -ne 0) { throw "Failed to install $artifact" }
+    }
+}
+function Remove-Installation {
+    foreach ($package in 'com.example.help_stu_agent.test','com.example.help_stu_agent') {
+        $result = & $adb -s $Serial uninstall $package
+        if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch '(?m)^Success\r?$') { throw "Failed to uninstall $package" }
+    }
+}
+function Set-Network([bool]$Connected) {
+    $mode = if ($Connected) { 'disable' } else { 'enable' }
+    & $adb -s $Serial shell cmd connectivity airplane-mode $mode
+    if ($LASTEXITCODE -ne 0) { throw "Airplane-mode $mode failed" }
+    $service = if ($Connected) { 'enable' } else { 'disable' }
+    foreach ($kind in 'wifi','data') {
+        & $adb -s $Serial shell svc $kind $service
+        if ($LASTEXITCODE -ne 0) { throw "$kind $service failed" }
+    }
+    Start-Sleep -Seconds 2
+}
+function Invoke-Phase([string]$Phase) {
+    Write-Output "$Workflow acceptance: $Phase"
+    $result = & $adb -s $Serial shell am instrument -w -r -e class $testMethod `
+        -e questionPhase $Phase -e pdfPhase $Phase com.example.help_stu_agent.test/androidx.test.runner.AndroidJUnitRunner
+    $runnerExit = $LASTEXITCODE
+    $result | Tee-Object -FilePath $log -Append
+    if ($runnerExit -ne 0 -or ($result -join "`n") -notmatch '(?m)^OK \(1 test\)\r?$') { throw "Native $Workflow phase $Phase failed; inspect $log" }
+}
+function Stop-Helper($Helper) {
+    if ($Helper.HasExited) { return }
+    $children = Get-CimInstance Win32_Process | Where-Object { $_.ParentProcessId -eq $Helper.Id }
+    foreach ($child in $children) { Stop-Process -Id $child.ProcessId -Force -ErrorAction SilentlyContinue }
+    if (-not $Helper.HasExited) { Stop-Process -Id $Helper.Id -Force }
+}
+function Start-Helper($Fixture, [bool]$Resume = $false) {
+    $source = Join-Path $workspace ('test/' + $Fixture[0])
+    $arguments = @('"' + $source + '"','"' + (Join-Path $directory $Fixture[1]) + '"')
+    if ($Fixture[1] -eq 'gateway') { $arguments += $Workflow }
+    if ($Resume) { $arguments += '--resume' }
+    $suffix = if ($Resume) { 'resumed' } else { 'initial' }
+    $helper = Start-Process -FilePath $python -ArgumentList $arguments -PassThru -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $env:TEMP ("$($Fixture[1])-$Workflow-$suffix.stdout.log")) `
+        -RedirectStandardError (Join-Path $env:TEMP ("$($Fixture[1])-$Workflow-$suffix.stderr.log"))
+    $script:helpers += $helper
+    $ready = $false
+    for ($attempt = 0; $attempt -lt 60; $attempt++) {
+        if ($helper.HasExited) { throw "Fixture $($Fixture[0]) exited" }
+        try { $ready = (Invoke-WebRequest ("http://127.0.0.1:$($Fixture[2])$($Fixture[3])") -UseBasicParsing -TimeoutSec 1).StatusCode -eq 200 } catch { $ready = $false }
+        if ($ready) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $ready) { throw "Fixture $($Fixture[0]) did not become ready" }
+    return $helper
+}
+Push-Location (Join-Path $workspace 'help_stu_agent')
+try {
+    $learningHelper = Start-Helper @('native_account_backend.py','learning',18000,'/')
+    $gatewayFixture = @('native_question_gateway.py','gateway',18001,'/native/health')
+    $gatewayHelper = Start-Helper $gatewayFixture
+    # Let Android's real network monitor validate reachability of the isolated backend.
+    # Default Google probes are unavailable on some development networks.
+    foreach ($key in 'captive_portal_http_url','captive_portal_https_url') {
+        & $adb -s $Serial shell settings put global $key 'http://10.0.2.2:18001/native/connectivity'
+        if ($LASTEXITCODE -ne 0) { throw "Cannot configure emulator probe $key" }
+    }
+    & $adb -s $Serial shell settings put global captive_portal_use_https 0
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot configure isolated HTTP network probe' }
+    Set-Network $false
+    $profileAttempted = $true
+    & $gradle --offline :app:assembleDebug :app:assembleDebugAndroidTest '-PLEARNING_API_BASE_URL=http://10.0.2.2:18000/' '-PMAIN_API_BASE_URL=http://10.0.2.2:18001/'
+    if ($LASTEXITCODE -ne 0) { throw "Native $Workflow APK build failed" }
+    Install-Artifacts
+    $cleared = & $adb -s $Serial shell pm clear com.example.help_stu_agent
+    if ($LASTEXITCODE -ne 0 -or ($cleared -join "`n") -notmatch '(?m)^Success\r?$') { throw 'Failed to clear disposable test installation' }
+    Set-Content -LiteralPath $log -Value ''
+    Set-Network $true
+    Invoke-Phase 'login'
+    Set-Network $false
+    Invoke-Phase 'offline'
+    Set-Network $true
+    if ($Workflow -eq 'question') {
+        Invoke-Phase 'online'
+        Set-Network $false
+        Invoke-Phase 'offline_clear'
+        Set-Network $true
+        Invoke-Phase 'clear_online'
+    } else {
+        Invoke-Phase 'interrupted'
+        & $adb -s $Serial shell am force-stop com.example.help_stu_agent
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot stop the isolated PDF app process' }
+        Stop-Helper $gatewayHelper
+        $gatewayHelper = Start-Helper $gatewayFixture $true
+        Invoke-Phase 'online'
+    }
+    Remove-Installation
+    Install-Artifacts
+    Invoke-Phase 'restore'
+} finally {
+    try {
+        try { Set-Network $true } finally { foreach ($helper in $helpers) { Stop-Helper $helper } }
+        if ($profileAttempted) {
+            & $gradle --offline :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+            if ($LASTEXITCODE -ne 0) { throw 'Default APK restoration failed; rebuild without test endpoint properties' }
+            Install-Artifacts
+            $cleared = & $adb -s $Serial shell pm clear com.example.help_stu_agent
+            if ($LASTEXITCODE -ne 0 -or ($cleared -join "`n") -notmatch '(?m)^Success\r?$') { throw 'Failed to clear isolated data after default APK restoration' }
+        }
+    } finally {
+        foreach ($key in $probeSettings.Keys) {
+            if ($probeSettings[$key] -eq 'null') { & $adb -s $Serial shell settings delete global $key }
+            else { & $adb -s $Serial shell settings put global $key $probeSettings[$key] }
+        }
+        Pop-Location
+    }
+}

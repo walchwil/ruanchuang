@@ -21,7 +21,7 @@ Room schema 仍为 16。构建为本机离线工具链；下载、MySQL 与缓�
 当前本地 data 与 SQLite 的校验备份已放在 backups/；部署密钥独立保管，不进入备份。
 服务端业务原件不会为了容量指标被自动删除；备份轮换只处理验证过的备份。
 
-知识树提问的实际联网 WorkManager 调度、丢回执重试及卸载重装恢复已通过本文件末节的六阶段验收。
+知识树提问的六阶段及 PDF/讲义/简报/Elite 生成的五阶段实际联网 WorkManager、丢回执重试和卸载重装验收已通过，详见本文件末尾。
 待验收：Android 完整页面/录音/选择器、其他任务的实际联网约束调度、系统重启与整 APP 容量曲线、生产旧库升级、
 远程对象存储及真实多主机卷/远程 Chroma、真实课堂语义召回与端到端 TTFT。
 这轮已完成代码与本地验证，不能据此宣称生产系统或全部旧历史已迁移完毕。
@@ -309,3 +309,19 @@ SQL 恢复游标升级到 version 2，记录已恢复归档身份；旧游标或
 最终 JVM XML 汇总 120 项，零失败/错误/跳过；debug 与 instrumentation APK 编译成功。默认端点已核对，不含 18000/18001 测试覆盖值。默认 APK SHA-256：78F57D5D0AEB534B93CB61029C4A3CC37FCBADC48E58956D9AB294E279DBE4D4。Room 仍为 16，未修改生产 Android 源码或 SQL schema；此前 9 项原生存储/详情验证仍为前阶段证据，本阶段没有重复运行。验收后关闭本次临时模拟器。
 
 仍未完成生产部署、原历史账号注册表恢复、全页面导航/录音/选择器、系统重启与真机换机、全 APP 长期容量曲线及实际课堂语义召回/端到端 TTFT；本轮使用固定答案，不据此评价云模型回答质量。完整目标继续 active。
+
+## 2026-10-04：PDF 原件、生成检查点与进程/服务器重启的原生验收
+
+新增 PdfRecoveryRuntimeTest 与 test/native_pdf_routes.py。复用既有账号后端、网关/JWT 和手机生产仓库/队列，实际生产 PDF 路由体及恢复循环由现有 gateway_route_source 加载；树、讲义、简报、Elite 的云生成用固定替身，相关持久作业/提交/SQL 接收/文件展示/后台补传真实执行。Android PdfDocument 创建有效测试 PDF，网关用实际 PyMuPDF 读取其中的文字，并记录树和讲义接收的原件 SHA-256；图片替身生成本地 2×2 PNG，图片持久 SQL 与 Coil 网络解码真实执行。未启动地图向量索引消费器，与 PDF 无关的照片/反思/遗留档案重放不运行；不构成完整推理服务启动、云内容质量或语义召回验收。
+
+test/verify_android_workflow_recovery.ps1 统一隔离服务、网络开关、APK 恢复及重装流程，支持 question/pdf；原 verify_android_question_recovery.ps1 保留为 question 入口。PDF 五次独立 instrumentation 调用均返回 OK (1 test)，脚本整体退出 0：
+
+- login：空本地状态真实登录，确认网关初始启动一次。
+- offline：确认 activeNetwork 为空；调用实际 PdfWorkQueue.enqueueBatch，私有原件/检查点 SHA-256 与选择源一致，实际联网任务保持 ENQUEUED、尝试次数 0。随后删除测试 cacheDir 中的选择源，后续只能使用 filesDir 持久原件。
+- interrupted：联网后真实 Worker 创建文档、生成/确认知识树，讲义已在服务器提交时测试丢弃回执并返回 503。实际 Worker 进入 RETRY/ENQUEUED；树检查点保留、讲义检查点未误置完成、私有原件仍保持原哈希。树/讲义均仅生成一次，简报/Elite 尚未生成。
+- online：脚本实际 force-stop App，并停止/重新启动持有同一隔离目录的网关；恢复只接受已写入 fixture 标记的 D 盘测试目录。下一 Android 进程确认登录/原件仍在，真实 WorkManager 从原任务继续。树、讲义、简报和 Elite 各生成一次，成功后私有原件才释放；服务器只有一份树、一张卡片和两条 Elite。真实仓库读取正文/四个案例，应用 Coil 在禁用缓存后从 SQL 图片 API 解码，真实 KnowledgeTreePageFromId 显示生成树；切账号后页面隐藏、三类详情不可读。
+- restore：真正卸载 App 与测试包再安装；确认登录/token、私有标记、PDF 待办及三类 Room 行全为空。同账号重新登录恢复树/卡片/两条 Elite 与图片，真实知识树页面显示并能随账号切换隐藏；没有重新生成上述内容。
+
+初次编译因 Android PdfDocument 不是 Kotlin use 支持的 Closeable 而失败，测试改为明确 try/finally close 后通过；没有将编译失败算作原生验收。共用脚本改造后，原知识树提问六阶段重新实际执行并全部通过；本阶段合计 11 次成功 instrumentation 调用。最终 JVM XML 仍为 120 项，零失败/错误/跳过（Gradle 沿用未变单元测试结果）；debug 和 instrumentation APK 编译成功。默认端点已恢复核对，APK SHA-256 仍为 78F57D5D0AEB534B93CB61029C4A3CC37FCBADC48E58956D9AB294E279DBE4D4。脚本停止自己的服务、清除隔离 App 数据并恢复三项网络探测设置；检查端口/进程无服务残留后关闭临时模拟器。没有下载，全部数据/日志/运行时在 D 盘。
+
+本阶段未修改生产 Android/后端源码或数据库 schema，不改变产品操作流程；新增的是实际恢复证据及可重复执行的验收入口。选择源使用真实 file URI，但没有操作系统选择器/外部提供者权限验收；force-stop 和网关进程重启不等于 Android 系统重启，也没有在模型生成尚未提交时强杀服务器。尚未提交给服务器的本地唯一原件仍无法承诺卸载后恢复。生产部署、原账号注册表、完整导航/录音/照片链路、真机换机、整 APP 长期容量曲线与课堂召回/TTFT 仍未完成，完整目标保持 active。

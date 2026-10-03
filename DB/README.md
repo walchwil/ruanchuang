@@ -263,3 +263,36 @@ not public Internet or production network availability. No map index consumer is
 started here, so this acceptance does not measure vector ingestion or retrieval
 recall. Production deployment, cloud answer quality, TTFT, original historical
 accounts and full app capacity/workflow acceptance remain open.
+
+### Native PDF pipeline and restart acceptance (2026-10-04)
+
+The shared runner now supports both workflows:
+
+```powershell
+./test/verify_android_workflow_recovery.ps1 -Workflow pdf
+./test/verify_android_question_recovery.ps1
+```
+
+Use only a running disposable emulator; these scripts clear its app state and
+uninstall/reinstall both APKs. Runtime paths, private fixtures and logs remain on D.
+Each run creates new SQL/gateway directories. Only an explicit matching fixture
+marker permits the PDF gateway's restart using its existing directory.
+
+Five real Android PDF phases passed: offline submission/private copy with the
+selector source deleted; lost committed handout acknowledgement; actual app
+force-stop and gateway process restart; resumed WorkManager success; real APK
+uninstall/reinstall and account-history recovery. Tree/handout generation received
+the same SHA-256 original, verified by parsing an actual Android-created PDF with
+PyMuPDF. Tree, handout, brief and Elite generation substitutes each ran once.
+SQL history contained one tree, one card and two Elite ideas/four cases; restored
+images decoded through actual authenticated Coil networking without its caches.
+The real knowledge-tree detail page rendered and hid content on account changes.
+
+The six question phases also passed again after runner extraction (11 successful
+instrumentation calls total). Default APK endpoints/hash were restored, all
+fixture listeners stopped and system probe settings restored. Production source
+and schema are unchanged. Cloud generation is substituted; unrelated replayers
+and the map vector consumer are omitted. This does not prove real selector
+permissions, system reboot, interruption before model-result commit, production
+deployment, long-term app capacity, semantic recall or TTFT. A unique original
+never submitted to any server cannot be recovered after uninstall.

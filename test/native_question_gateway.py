@@ -9,9 +9,17 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 directory = Path(sys.argv[1]).resolve()
-if directory.drive.upper() != "D:" or not directory.is_relative_to((ROOT / "data/test").resolve()) or directory.exists():
+workflow = sys.argv[2] if len(sys.argv) > 2 else "question"
+resume = "--resume" in sys.argv[3:]
+marker = directory / "native-fixture.json"
+proof = {"version": 1, "workflow": workflow}
+if workflow not in {"question", "pdf"} or directory.drive.upper() != "D:" or not directory.is_relative_to((ROOT / "data/test").resolve()):
     raise RuntimeError("Use a fresh gateway fixture under D: project test storage")
-directory.mkdir(parents=True)
+if resume:
+    if not marker.is_file() or json.loads(marker.read_text()) != proof: raise RuntimeError("Cannot resume an unproved native fixture")
+else:
+    directory.mkdir(parents=True)
+    marker.write_text(json.dumps(proof))
 os.environ.update(KNOWLEDGE_QUESTION_DIR=str(directory / "questions"), KNOWLEDGE_TREE_CHROMA_PATH=str(directory / "vectors"),
     KNOWLEDGE_TREE_EMBEDDING_MODE="hash", HF_HUB_OFFLINE="1", HF_HOME=str(directory / "hf"),
     LEARNING_DB_API_BASE_URL="http://127.0.0.1:18000/api/v1",
@@ -29,7 +37,7 @@ from run.api import knowledge
 import uvicorn
 
 app = FastAPI()
-audit = {"calls": [], "lost_receipts": 0}
+audit = json.loads((directory / "audit.json").read_text()) if resume else {"calls": [], "lost_receipts": 0}
 audit_lock = threading.Lock()
 original_factory = learning_qa.create_qa_system
 
@@ -80,9 +88,21 @@ async def lose_first_committed_answer(request: Request, call_next):
         if lose:
             async for _ in response.body_iterator: pass
             return JSONResponse({"detail": "Disposable fixture lost a committed answer receipt"}, status_code=503)
+    if workflow == "pdf" and request.url.path == "/generate_handout" and response.status_code == 204:
+        with audit_lock:
+            lose = audit["lost_handout"] == 0
+            if lose:
+                audit["lost_handout"] += 1
+                _atomic_write_json(str(directory / "audit.json"), audit)
+        if lose:
+            async for _ in response.body_iterator: pass
+            return JSONResponse({"detail": "Disposable fixture lost a committed handout receipt"}, status_code=503)
     return response
 
 
+if workflow == "pdf":
+    from native_pdf_routes import attach_pdf_routes
+    attach_pdf_routes(app, directory, audit, audit_lock)
 secure_routes(app, public={"/native/health", "/native/connectivity"}, gateway=True, principal_validator=validate_principal)
 app.add_event_handler("shutdown", close_principal_client)
 
