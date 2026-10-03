@@ -141,6 +141,7 @@ try {
         if (-not $eliteRecovered) { throw 'Server did not restore both Elite ideas while the phone was offline/stopped' }
         $recoveryAudit = Invoke-RestMethod 'http://127.0.0.1:18001/native/audit' -Headers $fixtureHeaders -TimeoutSec 2
         if ($recoveryAudit.pdf_calls.elite -ne 1 -or $recoveryAudit.elite_structure_calls -ne 1 -or $recoveryAudit.pdf_starts -ne 3) { throw 'Server repeated an already committed Elite model result' }
+        if (@($recoveryAudit.elite_image_calls).Count -ne 6 -or @($recoveryAudit.elite_image_calls.prompt_sha256 | Select-Object -Unique).Count -ne 6) { throw 'Server regenerated a previously committed Elite image' }
         Write-Output 'Server checkpoint restored two SQL Elite ideas while Android was offline/stopped; no model regeneration'
         Set-Network $true
         Invoke-Phase 'online'

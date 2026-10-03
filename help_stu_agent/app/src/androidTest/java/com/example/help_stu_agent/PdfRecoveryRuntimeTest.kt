@@ -204,6 +204,7 @@ class PdfRecoveryRuntimeTest {
                 assertEquals(1, calls.get("elite").asInt)
                 assertEquals(0, calls.get("brief").asInt)
                 assertEquals(1, audit().get("elite_structure_calls").asInt)
+                assertEquals(3, audit().getAsJsonArray("elite_image_calls").size())
             }
             "online" -> {
                 assertEquals(1, session.userIdFlow.first())
@@ -219,6 +220,9 @@ class PdfRecoveryRuntimeTest {
                 checkCalls(true)
                 assertEquals(1, audit().get("elite_structure_calls").asInt)
                 assertEquals(1, audit().get("elite_interrupts").asInt)
+                val imageCalls = audit().getAsJsonArray("elite_image_calls")
+                assertEquals(6, imageCalls.size())
+                assertEquals(6, imageCalls.map { it.asJsonObject.get("prompt_sha256").asString }.toSet().size)
                 assertEquals(1, audit().get("lost_handout").asInt)
             }
             "restore" -> {

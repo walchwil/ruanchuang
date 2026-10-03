@@ -358,3 +358,41 @@ A cloud result that has not reached its checkpoint can still require another
 call after interruption; individual unfinished image/search calls may repeat too.
 Production deployment, historical account registry recovery, remote multi-host
 storage, full app capacity, semantic recall and TTFT remain open.
+
+### Elite image commits and interrupted batches (2026-10-04)
+
+Each generated card/case image now uses the existing binary atomic writer with
+a unique temporary file, fsync, replacement and failure cleanup. Windows sharing
+denials retry twice at 10 ms; persistent failures preserve the previous image.
+After each published image, its path is committed to the private generation
+checkpoint. Recovery validates containment in the image directory and actual
+Pillow verification/decoding rather than accepting a file merely because it
+exists. Corrupt cached images can be repaired. Invalid cloud case bytes use the
+existing local fallback; valid originals remain usable when resizing fails.
+Explicit force regeneration retains its original behavior.
+
+Six new media checks passed, including an actual child-process kill during the
+second case call: recovery retained the first case's original pixels and made
+six unique successful image calls in total (two cards/four cases), without
+repeating committed text/structure. The original code accepted corrupt files,
+left a temporary on failed flush and repeated the first case (seven calls).
+Eleven Elite checkpoint/concurrency, five photo, two screenshot, two Elite scope
+and twelve authorization checks also passed: 38 checks in this stage. The photo
+fixture now directs SQL brief reads to its isolated backend. The outdated
+screenshot JWT check now verifies a signed token and rejects an unsigned one.
+
+All six native PDF phases passed with the actual image helpers, resize, binary
+writes and per-image checkpoints; only cloud image bytes are substituted. After
+gateway kill/restart while Android stayed offline/stopped, SQL history restored
+two ideas with six distinct image calls and one primary/structure call each.
+Real APK reinstall recovered the images through authenticated Coil decoding.
+An earlier run failed because the fixture resolved relative paths against the
+workspace instead of the generator root; that fixture was fixed before this
+successful run. Default APK endpoints/hash and network probes were restored,
+fixture ports stopped and the disposable emulator closed. No schema or Android
+production source changed; 120 JVM results were reused, not freshly executed.
+
+Only published images whose checkpoint commits succeeded are guaranteed reusable.
+An interrupted uncommitted cloud/media/search call can still repeat. These are
+isolated local recovery checks, not production deployment or cloud quality,
+remote storage, semantic recall, TTFT or full app capacity evidence.
