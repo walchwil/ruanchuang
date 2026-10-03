@@ -202,3 +202,18 @@ Learning_DB 新增账号/归档日过滤、按整数 ID 游标分页的 learning
 数据库新增账号/日期/ID 和账号/简报关联索引，旧 schema 可重复补建。本阶段 7 项真实文件/FastAPI/SQLite 检查（含 105 条分页、归档日边界、当前反思、完整生成输入、原件保全及 EXPLAIN 使用索引）、3 项原生成回归、12 项授权、8 项真实 MySQL 检查通过。模型与 HTTP 传输仍为替身，没有云调用或下载；Android 沿用上一阶段 117 项及 APK。本地 SQLite 索引已补建。
 
 先部署 Learning_DB 新接口与索引，再部署生成网关。遗留无关联卡片不能靠标题/日期推断为某一旧 DailyBrief，历史混入材料、未知账号、服务器生产数据迁移与 Android 原生验收仍待解决。原第 5 项的“课内输入仅本地文件”已由此阶段改进；更早无凭据历史不能当作已全部统一。完整目标保持 active。
+
+## 2026-10-04：Android 35 原生存储验收
+
+Android emulator 37.2.12、Google APIs API 35 x86_64 镜像及 AVD 已安装到项目 D 盘路径，使用 WHPX、2 GiB RAM、2 核无窗口运行。SDK 下载、Gradle 依赖/公共镜像缓存、测试日志和 AVD 数据均指向 D 盘；无需安装 Android Studio。验证后已关闭模拟器和隔离 MySQL 测试服务。
+
+真实 Android instrumentation 5 项通过：
+- 每个旧 Room schema 2–15 分别升级到 16，由生成的 Room schema 校验并逐字段核对原记录；未为未知归属记录补账号。没有 schema 1，不能证明版本 1 升级。
+- 实际 Room DAO 将 215 条已确认摘要裁剪到 200 条，并保留保护 ID、待上传原文、未知归属和其他账号。
+- 约 3 MiB 中文/emoji 旧 Elite 正文通过 Android CursorWindow 的 BLOB 分块读取，持久转存后关闭/重开数据库仍可读取，未知归属不发网络。
+- filesDir 原子反思待办重开保持不变；真实队列保留 CONNECTED 约束并对同名工作去重，实际 WorkManager 执行账号不匹配任务返回 RETRY，原文保留。
+- 在明确设置 auto_vacuum=NONE 的旧库试验中，释放 12 MiB 测试正文后，实际 WorkManager 执行 RoomMaintenanceWorker，保留唯一原文/未知归属，切换 incremental 模式且数据库文件小于维护前一半。Android 新库可能默认 FULL，故不把这项人为旧库试验当作手机整体占用曲线。
+
+最初后台检查误以为模拟器有已验证网络；诊断确认 Wi-Fi 未 VALIDATED 后，分别检查正式队列的联网约束和无联网约束试验任务的账号保护，未更改产品联网规则。首次空间试验没有生成足够空闲页；明确旧库模式后通过。最终脚本 test/verify_android_storage.ps1 返回成功及 OK (5 tests)，adb 即使退出 0 也不会把失败测试误判成功。
+
+JVM 最终 117 项，零失败/错误/跳过；APK 与 instrumentation APK 编译成功。最新 APK SHA-256：FF105706890BBC783A664127109A844D3A7546E996215312DAC8144887E9F6BB。原生测试启动了 MainActivity，未完成全部页面交互、录音/选择器、真实后端离线联网/换机恢复、后台杀进程/重启、Coil 图片及整 APP 长期占用验收，也没有生产部署或云模型/TTFT 验收。完整目标保持 active。

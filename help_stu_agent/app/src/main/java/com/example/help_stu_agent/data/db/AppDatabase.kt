@@ -33,18 +33,17 @@ abstract class AppDatabase : RoomDatabase() {
 
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
-                val inst = Room.databaseBuilder(
-                    context.applicationContext,
-                    AppDatabase::class.java,
-                    "help_stu_agent.db"
-                )
-                    // 保留旧版本的 Room/文件缓存，后续 Repository 再把正文迁移到服务器。
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16)
-                    .build()
+                val inst = build(context, "help_stu_agent.db")
                 INSTANCE = inst
                 inst
             }
         }
+
+        internal fun build(context: Context, name: String): AppDatabase = Room.databaseBuilder(
+            context.applicationContext, AppDatabase::class.java, name
+        ).addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
+            MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12,
+            MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16).build()
 
         private val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {

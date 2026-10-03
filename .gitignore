@@ -18,6 +18,7 @@ chroma_db/
 /.gradle-home/
 /.jdk/
 /android-sdk/
+/.android/
 /.mysql/
 
 # Local verification output and repair snapshots are not source files.

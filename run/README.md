@@ -407,3 +407,23 @@ acknowledged rows, corrupt/foreign/missing linked cards and remote outages stop
 generation rather than silently using a partial input set. `LEARNING_DB_DISABLE=1`
 retains the explicitly disabled local mode. Unknown old records and unproven
 legacy card/brief relationships need reviewed migration, not title/date matching.
+
+## Native Android storage verification
+
+`test/verify_android_storage.ps1` builds cached debug/test APKs, runs 117 JVM
+checks, installs them on the selected test device, and runs five real Android
+storage checks. It inspects the instrumentation verdict because adb can return
+exit 0 even for test failures. Supply `-Serial` to select a disposable test device.
+This changes the test app's database state and should run on an emulator/test
+installation, not a user's real installation containing business records.
+
+Installed local AVD: `edu-storage-api35`; SDK: `D:/oppo_edu_app/android-sdk`;
+AVD/cache: `D:/oppo_edu_app/.android`; JVM/Gradle/temp paths are configured by the
+script. Before starting the emulator, set ANDROID_USER_HOME to that .android
+path and ANDROID_AVD_HOME to .android/avd. Run emulator/emulator.exe with
+`-avd edu-storage-api35 -no-window -no-audio -no-snapshot -gpu swiftshader_indirect
+-memory 2048 -cores 2`. Once booted, run the PowerShell verification script.
+The tests validate migration, real Room pruning, large-body native reads,
+reflection-file/WorkManager account protection and native SQLite reclamation.
+They do not prove production networking, cloud-model quality, full UI flows or
+long-term app-wide storage limits. Stop the test emulator after use.
