@@ -124,6 +124,25 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Cannot stop the isolated PDF app process' }
         Stop-Helper $gatewayHelper
         $gatewayHelper = Start-Helper $gatewayFixture $true
+        Invoke-Phase 'elite_interrupted'
+        Set-Network $false
+        & $adb -s $Serial shell am force-stop com.example.help_stu_agent
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot stop the PDF app before autonomous Elite recovery' }
+        Stop-Helper $gatewayHelper
+        $gatewayHelper = Start-Helper $gatewayFixture $true
+        # The phone stays offline/stopped: recovery must execute from the server checkpoint alone.
+        $eliteRecovered = $false
+        $fixtureHeaders = @{ 'X-Internal-Token' = 'native-acceptance-only-service-key' }
+        for ($attempt = 0; $attempt -lt 100; $attempt++) {
+            $history = Invoke-RestMethod 'http://127.0.0.1:18000/api/v1/elite-ideas?user_id=1' -Headers $fixtureHeaders -TimeoutSec 2
+            if (@($history).Count -eq 2) { $eliteRecovered = $true; break }
+            Start-Sleep -Milliseconds 200
+        }
+        if (-not $eliteRecovered) { throw 'Server did not restore both Elite ideas while the phone was offline/stopped' }
+        $recoveryAudit = Invoke-RestMethod 'http://127.0.0.1:18001/native/audit' -Headers $fixtureHeaders -TimeoutSec 2
+        if ($recoveryAudit.pdf_calls.elite -ne 1 -or $recoveryAudit.elite_structure_calls -ne 1 -or $recoveryAudit.pdf_starts -ne 3) { throw 'Server repeated an already committed Elite model result' }
+        Write-Output 'Server checkpoint restored two SQL Elite ideas while Android was offline/stopped; no model regeneration'
+        Set-Network $true
         Invoke-Phase 'online'
     }
     Remove-Installation

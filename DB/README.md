@@ -323,3 +323,38 @@ generated once and account history/images restored after actual reinstall.
 This does not establish cloud generation quality, production multi-host behavior
 or recall/TTFT. Killing a worker before its first final Elite JSON commit may
 still repeat model work; no new intermediate model checkpoint is claimed.
+
+### Elite model checkpoints and autonomous recovery (2026-10-04)
+
+New owned Elite requests now atomically save a private
+`*_elite_generation.json` checkpoint before model work, after the primary text,
+after structured extraction, and during media/search enrichment. Request metadata,
+the accepted handout snapshot, text and payload each carry a SHA-256 digest.
+Final presentation/history files retain their original names and response fields;
+private checkpoints are excluded from those readers. Cached legacy outputs need
+no migration. Explicit force regeneration still starts new model work.
+
+The existing startup recovery loop admits Elite jobs alongside trees, handouts
+and briefs, with at most two total recovery calls in flight and rotating admission
+order. Automatic recovery uses the accepted snapshot even if the processing export
+was deleted or changed. It requires an explicitly accepted positive account id
+matching the owned document name; a filename alone cannot assign old data to an
+account. Ownerless and damaged checkpoints remain intact for review. Missing case
+media, when image generation is enabled, leaves a job pending for later repair.
+
+Eleven Elite checks cover actual killed processes before structured extraction
+and during media work, deleted/changed exports, retained corrupted checkpoints,
+owner isolation, fair admission and missing-image repair. PDF jobs (8), derivatives
+(8), history (6), Elite route scope (2) and authorization (12) also passed:
+47 backend checks total. The native PDF runner now has six Android phases and
+an additional server-only gate: after the actual gateway is killed during Elite
+media work, Android remains offline and force-stopped while a restarted gateway
+restores two SQL Elite ideas from its checkpoint. Primary and structured model
+substitutes each run once; the phone subsequently completes and actual reinstall
+restores the generated tree, card, ideas and images.
+
+These checks use fixed cloud substitutes, not model-quality or latency evidence.
+A cloud result that has not reached its checkpoint can still require another
+call after interruption; individual unfinished image/search calls may repeat too.
+Production deployment, historical account registry recovery, remote multi-host
+storage, full app capacity, semantic recall and TTFT remain open.

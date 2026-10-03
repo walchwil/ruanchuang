@@ -16,6 +16,7 @@ from gateway_route_source import parse_gateway
 from run.api.gateway_schemas import DailyBriefMinimalResponse, JobCreateResp, JobStatusResp
 from run.services.elite_history import owned_filename, persist_owned_file, replay_owned_files
 from run.services.elite_ideas_persistence import _atomic_write_json
+from run.services.elite_generation import EliteGenerationCheckpoint, pending_elite_generations, resume_elite_generation
 from run.services.elite_presentation import read_elite_ideas
 from run.services.pdf_derivatives import PdfDerivativeStore
 from run.services.pdf_history import replay_pdf_history, try_deliver_pdf_tree
@@ -34,6 +35,8 @@ def attach_pdf_routes(app, directory, audit, audit_lock):
         audit["pdf_starts"] = audit.get("pdf_starts", 0) + 1
         audit.setdefault("pdf_calls", {"tree": [], "handout": [], "brief": 0, "elite": 0})
         audit.setdefault("lost_handout", 0)
+        audit.setdefault("elite_interrupts", 0)
+        audit.setdefault("elite_structure_calls", 0)
         _atomic_write_json(str(directory / "audit.json"), audit)
 
     def record(kind, digest=None):
@@ -79,11 +82,24 @@ def attach_pdf_routes(app, directory, audit, audit_lock):
         return "Native generated ideas"
 
     def build_elite(text):
+        with audit_lock:
+            audit["elite_structure_calls"] += 1
+            _atomic_write_json(str(directory / "audit.json"), audit)
         return {"elite_idea_cards": [{"card_index": i,
                 "meta_idea_name": f"Native generated idea {i}", "meta_explanation": "Native PDF idea body",
                 "origin_concept": "Native lecture", "created_at": datetime.now(timezone.utc).isoformat()} for i in range(2)],
                 "elite_idea_cases": [{"card_index": i, "case_title": f"Native case {i}-{j}",
                     "case_content": "Native generated case body", "image_path": str(image)} for i in range(2) for j in range(2)]}
+
+    def interrupt_media(**kwargs):
+        with audit_lock:
+            interrupt = audit["elite_interrupts"] == 0
+            if interrupt:
+                audit["elite_interrupts"] += 1
+                _atomic_write_json(str(directory / "audit.json"), audit)
+        if interrupt:
+            # The runner kills this actual gateway process after the private model checkpoint commits.
+            while True: time.sleep(.1)
 
     # Exercise the actual shared Elite cache, locks and writes; only cloud work is substituted.
     os.environ.update(ELITE_IDEAS_DISABLE_SG="1", ELITE_IDEAS_DISABLE_LLM="0")
@@ -93,8 +109,9 @@ def attach_pdf_routes(app, directory, audit, audit_lock):
     elite_namespace = dict(os=os, time=time, json=json, Path=Path,
         HANDOUT_DIR=str(derivatives.handouts), PROJECT_ROOT=str(data), ELITE_IDEAS_OUTPUT_DIR=str(ideas),
         _generation_lock=_generation_lock, _archive_lock=_archive_lock, _atomic_write_json=_atomic_write_json,
+        EliteGenerationCheckpoint=EliteGenerationCheckpoint, owned_filename=owned_filename,
         atomic_write_text=atomic_write_text, extract_elite_ideas=extract_elite, build_db_aligned_payload=build_elite,
-        _should_generate_elite_ideas_images=lambda: False, _maybe_generate_images_for_cards=lambda **kwargs: None,
+        _should_generate_elite_ideas_images=lambda: False, _maybe_generate_images_for_cards=interrupt_media,
         _maybe_generate_images_for_cases=lambda **kwargs: None)
     selected_elite = [node for node in elite_source.body if getattr(node, "name", None) in elite_names]
     if {node.name for node in selected_elite} != elite_names: raise RuntimeError("Actual Elite generator inventory changed")
@@ -116,12 +133,13 @@ def attach_pdf_routes(app, directory, audit, audit_lock):
         _persist_owned_elite_file=lambda path, owner: persist_owned_file(path, owner, image_data, lambda _: ""),
         read_elite_ideas=read_elite_ideas, _elite_ideas_image_data_url=image_data, _elite_ideas_image_url=lambda _: "",
         ELITE_IDEAS_DIR=str(ideas), project_root=str(data), _bg_generate_elite_ideas_from_handout=noop,
+        pending_elite_generations=pending_elite_generations, resume_elite_generation=resume_elite_generation,
         try_deliver_pdf_tree=try_deliver_pdf_tree, replay_pdf_history=replay_pdf_history, replay_owned_files=replay_owned_files,
         replay_link_archives=noop, replay_photo_archives=noop, replay_legacy_archives=noop,
         replay_card_reflections=noop, _update_briefing_via_llm=noop, generate_prompt_questions=noop)
     names = {"create_pdf_job", "get_pdf_job", "get_pdf_job_result", "_run_knowledge_tree_job",
         "generate_handout", "_run_handout_job", "upload_pdf_generate_daily_brief", "_run_pdf_brief_job",
-        "extract_elite_ideas", "api_get_elite_ideas", "_start_elite_history_replay", "_stop_elite_history_replay"}
+        "extract_elite_ideas", "api_get_elite_ideas", "_run_elite_generation_job", "_start_elite_history_replay", "_stop_elite_history_replay"}
     selected = [node for node in parse_gateway(root).body if getattr(node, "name", None) in names]
     if {node.name for node in selected} != names: raise RuntimeError("Actual PDF route inventory changed")
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(root / "run/server.py"), "exec"), namespace)

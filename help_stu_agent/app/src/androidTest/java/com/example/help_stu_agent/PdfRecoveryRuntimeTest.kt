@@ -185,10 +185,30 @@ class PdfRecoveryRuntimeTest {
                 assertEquals(savedHash(), digest(original(id)))
                 checkCalls(false)
             }
-            "online" -> {
+            "elite_interrupted" -> {
                 assertEquals(1, session.userIdFlow.first())
                 val id = savedId()
                 assertEquals(2, audit().get("pdf_starts").asInt)
+                PdfWorkQueue.recover(context, 1)
+                waitUntil("Elite model checkpoint before gateway process kill") {
+                    audit().get("elite_interrupts").asInt == 1 && work(id).state == WorkInfo.State.RUNNING
+                }
+                val task = storage.requireTask(id, 1)
+                assertNotNull(task.treeId)
+                assertNotNull(task.handoutFilename)
+                assertNull(task.eliteFilename)
+                assertNull(task.cardId)
+                assertEquals(savedHash(), digest(original(id)))
+                assertEquals(0, api.getEliteIdeaSummaries(1).size)
+                val calls = audit().getAsJsonObject("pdf_calls")
+                assertEquals(1, calls.get("elite").asInt)
+                assertEquals(0, calls.get("brief").asInt)
+                assertEquals(1, audit().get("elite_structure_calls").asInt)
+            }
+            "online" -> {
+                assertEquals(1, session.userIdFlow.first())
+                val id = savedId()
+                assertEquals(3, audit().get("pdf_starts").asInt)
                 assertEquals(savedHash(), digest(original(id)))
                 PdfWorkQueue.recover(context, 1)
                 waitUntil("actual resumed PDF WorkManager success") { work(id).state == WorkInfo.State.SUCCEEDED }
@@ -197,6 +217,8 @@ class PdfRecoveryRuntimeTest {
                 waitUntil("all generated SQL history") { api.getKnowledgeMapSummaries(1).size == 1 && api.getKnowledgeCardSummaries(1).size == 1 && api.getEliteIdeaSummaries(1).size == 2 }
                 verifyRemoteContent(render = true)
                 checkCalls(true)
+                assertEquals(1, audit().get("elite_structure_calls").asInt)
+                assertEquals(1, audit().get("elite_interrupts").asInt)
                 assertEquals(1, audit().get("lost_handout").asInt)
             }
             "restore" -> {
