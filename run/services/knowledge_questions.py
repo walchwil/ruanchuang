@@ -1,5 +1,6 @@
 """Durable knowledge-tree questions, answer checkpoints and retryable SQL delivery."""
 from datetime import datetime, timedelta, timezone
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import os
@@ -38,6 +39,7 @@ class KnowledgeQuestionStore:
         self.directory = Path(directory).resolve()
         self.cursor = 0
         self.analysis_cursor = 0
+        self.origin_scan_complete = False
 
     def _session_path(self, request):
         identity = [request.get("user_id"), request.get("tree_id"), request.get("map_id"), request["session_id"]]
@@ -50,6 +52,17 @@ class KnowledgeQuestionStore:
         if state.get("version") != 1 or state.get("scope") != self.scope(request):
             raise ValueError("Invalid question session state; retained")
         return state
+
+    @contextmanager
+    def _classroom_lock(self, request):
+        from run.services.question_scopes import scope_snapshot
+        members = scope_snapshot(self, self.scope(request))["scopes"]
+        with ExitStack() as locks:
+            # Sorted member gates also wait for an older worker already running the local scope alone.
+            for gate in sorted({self._session_path(member) for member in members}):
+                locks.enter_context(_generation_lock(str(gate)))
+                locks.enter_context(_archive_lock(gate))
+            yield members
 
     @staticmethod
     def scope(request):
@@ -87,7 +100,7 @@ class KnowledgeQuestionStore:
         identity = _hash(self.scope(request)) + "." + _hash([self.scope(request), client_id])
         path = self.directory / "jobs" / Path(*identity.split("."))
         gate = self._session_path(request)
-        with _generation_lock(str(gate)), _archive_lock(gate):
+        with self._classroom_lock(request) as members:
             if (path / "request.json").exists() or self._pending_path(identity).exists():
                 _, job = self._read(identity)
                 if job["input_sha256"] != _hash(request):
@@ -96,8 +109,13 @@ class KnowledgeQuestionStore:
                 return identity
             state = self._state(request)
             accepted = datetime.now(timezone.utc)
-            for field in ("last_accepted_at", "cleared_before"):
-                if state.get(field): accepted = max(accepted, _time(state[field]) + timedelta(microseconds=1))
+            from run.services.question_scopes import scope_snapshot
+            linked_cutoff = scope_snapshot(self, self.scope(request)).get("cleared_before")
+            if linked_cutoff: accepted = max(accepted, _time(linked_cutoff) + timedelta(microseconds=1))
+            for member in members:
+                member_state = self._state(member)
+                for field in ("last_accepted_at", "cleared_before"):
+                    if member_state.get(field): accepted = max(accepted, _time(member_state[field]) + timedelta(microseconds=1))
             job = {"version": 1, "request": request, "client_request_id": client_id,
                 "accepted_at": accepted.isoformat(), "input_sha256": _hash(request)}
             _atomic_write_json(str(self._pending_path(identity)), job)
@@ -145,6 +163,24 @@ class KnowledgeQuestionStore:
         return True
 
     def chat_history(self, session_id, user_id, tree_id, map_id, node_id, limit=50, before=None, *, restore_sql=False):
+        from run.services.question_scopes import scope_snapshot, share_node_clears
+        scope = {"session_id": session_id, "user_id": user_id, "tree_id": tree_id, "map_id": map_id}
+        snapshot = scope_snapshot(self, scope, refresh=restore_sql)
+        members = snapshot["scopes"]
+        if len(members) > 1: share_node_clears(self, members, node_id)
+        states = [(self._state(member).get("cleared_before"), self._chat_hidden(member, node_id)) for member in members]
+        pages = [self._chat_history(**member, node_id=node_id, limit=limit, before=before, restore_sql=restore_sql) for member in members]
+        cutoff = max((page["_clearedBefore"] for page in pages if page["_clearedBefore"]), key=_time, default=None)
+        rows = {row["receiptId"]: row for page in pages for row in page["items"] if not cutoff or _time(row["acceptedAt"]) > _time(cutoff)}
+        ordered = sorted(rows.values(), key=lambda row: (_time(row["acceptedAt"]), row["receiptId"]), reverse=True)
+        if states != [(self._state(member).get("cleared_before"), self._chat_hidden(member, node_id)) for member in members]:
+            raise RuntimeError("Linked history changed while reading; retry restoration")
+        has_more = len(ordered) > limit or any(page["nextCursor"] for page in pages)
+        selected = ordered[:limit]
+        cursor = json.dumps([selected[-1]["acceptedAt"], selected[-1]["receiptId"]], separators=(",", ":")) if has_more and selected else None
+        return {"items": list(reversed(selected)), "nextCursor": cursor}
+
+    def _chat_history(self, session_id, user_id, tree_id, map_id, node_id, limit=50, before=None, *, restore_sql=False):
         """Explicit node restoration; never invoked by the question/model hot path."""
         scope = {"session_id": session_id, "user_id": user_id, "tree_id": tree_id, "map_id": map_id}
         if type(user_id) is not int or user_id <= 0 or not tree_id or not node_id or not 1 <= limit <= 100:
@@ -203,7 +239,7 @@ class KnowledgeQuestionStore:
         has_more = len(rows) > limit
         page = rows[:limit]
         cursor = json.dumps([page[-1]["acceptedAt"], page[-1]["receiptId"]], separators=(",", ":")) if has_more else None
-        return {"items": list(reversed(page)), "nextCursor": cursor}
+        return {"items": list(reversed(page)), "nextCursor": cursor, "_clearedBefore": effective_cutoff}
 
     @staticmethod
     def _identity(path):
@@ -229,7 +265,10 @@ class KnowledgeQuestionStore:
 
     def _check_clear(self, job):
         state = self._state(job["request"])
-        if state.get("cleared_before") and _time(job["accepted_at"]) <= _time(state["cleared_before"]):
+        from run.services.question_scopes import scope_snapshot
+        cutoffs = [state.get("cleared_before"), scope_snapshot(self, self.scope(job["request"])).get("cleared_before")]
+        cutoff = max((value for value in cutoffs if value), key=_time, default=None)
+        if cutoff and _time(job["accepted_at"]) <= _time(cutoff):
             raise QuestionCleared("Question history was cleared")
 
     def result(self, identity):
@@ -251,13 +290,13 @@ class KnowledgeQuestionStore:
 
     def run(self, identity, answer):
         path, job = self._read(identity)
-        gate = self._session_path(job["request"])
         # Same classroom questions/clears are serialized across shared-directory workers.
-        with _generation_lock(str(gate)), _archive_lock(gate):
+        with self._classroom_lock(job["request"]) as members:
             self._check_clear(job)
             if self.result(identity) is not None: return self._run_locked(identity, answer)
             pending = []
-            for entry in self._pending_path(identity).parent.glob("*.json"):
+            paths = [entry for member in members for entry in (self.directory / "pending" / _hash(member)).glob("*.json")]
+            for entry in paths:
                 candidate_id = self._identity(entry)
                 try:
                     candidate_path, candidate = self._read(candidate_id)
@@ -357,6 +396,18 @@ class KnowledgeQuestionStore:
             print("[knowledge_questions] retained", identity, type(error).__name__)
             return False
 
+    def _analysis_metadata(self, job):
+        from run.services.question_scopes import scope_snapshot
+        request = job["request"]
+        linked = scope_snapshot(self, self.scope(request))
+        if linked.get("cleared_before") and _time(job["accepted_at"]) <= _time(linked["cleared_before"]):
+            raise QuestionCleared("Linked question history was cleared")
+        node_path = request.get("node_path")
+        metadata = {"userId": request.get("user_id"), "mapId": linked.get("map_id") or request.get("map_id"),
+            "treeId": request.get("tree_id"), "nodeId": request.get("node_id"), "nodeTitle": request.get("node_title"),
+            "nodePath": " > ".join(node_path) if isinstance(node_path, list) else node_path}
+        return {key: value for key, value in metadata.items() if value is not None}
+
     def analyze(self, identity, generate, save):
         path, job = self._read(identity)
         if not job["request"].get("save_analysis", True) or not job["request"].get("defer_analysis", True): return None
@@ -380,20 +431,18 @@ class KnowledgeQuestionStore:
                     raise ValueError("Invalid analysis checkpoint; retained")
                 analysis = checkpoint["analysis"]
             else:
+                if json.loads((path / "result.json").read_text(encoding="utf-8")).get("origin") == "sql":
+                    raise RuntimeError("SQL-only answer lacks original analysis inputs; retained")
                 analysis = generate(result)
                 if not isinstance(analysis, str) or not analysis.strip() or analysis.startswith(("生成学习分析失败", "LLM 客户端未初始化")):
                     raise RuntimeError("Optional analysis unavailable; retained")
                 _atomic_write_json(str(analysis_path), {"version": 1, "result_sha256": _hash(result), "analysis": analysis})
             gate = self._session_path(job["request"])
+            metadata = self._analysis_metadata(job)
             with _generation_lock(str(gate)), _archive_lock(gate):
                 self._check_clear(job)
-                request = job["request"]
-                node_path = request.get("node_path")
-                metadata = {"userId": request.get("user_id"), "mapId": request.get("map_id"), "treeId": request.get("tree_id"),
-                    "nodeId": request.get("node_id"), "nodeTitle": request.get("node_title"),
-                    "nodePath": " > ".join(node_path) if isinstance(node_path, list) else node_path}
                 saved = save(query=result["query"], learning_analysis=analysis, doc_id=analysis_id,
-                    metadata={key: value for key, value in metadata.items() if value is not None})
+                    metadata=metadata)
                 if saved != analysis_id: raise ValueError("Analysis index did not acknowledge stable identity")
                 _atomic_write_json(str(receipt_path), expected_receipt)
                 self._pending_path(identity, "analysis_pending").unlink(missing_ok=True)
@@ -419,10 +468,7 @@ class KnowledgeQuestionStore:
                         raise ValueError("Invalid analysis source; retained")
                     qa = qa_for_scope(request)
                     analysis_id = "kt_analysis_" + _hash(identity)
-                    metadata = {"userId": request["user_id"], "treeId": request.get("tree_id"), "mapId": request.get("map_id"),
-                        "nodeId": request.get("node_id"), "nodeTitle": request.get("node_title"),
-                        "nodePath": " > ".join(request["node_path"]) if isinstance(request.get("node_path"), list) else request.get("node_path")}
-                    metadata = {key: value for key, value in metadata.items() if value is not None}
+                    metadata = self._analysis_metadata(job)
                     current = qa.learning_search.collection.get(ids=[analysis_id], include=["documents", "metadatas"])
                     if current["ids"] and current["documents"][0] == checkpoint["analysis"] and all(current["metadatas"][0].get(k) == v for k, v in metadata.items()):
                         continue
@@ -439,6 +485,19 @@ class KnowledgeQuestionStore:
         return restored
 
     def local_questions(self, session_id, user_id=None, tree_id=None, map_id=None, limit=10, before=None, include_pending=False):
+        from run.services.question_scopes import scope_snapshot
+        scope = {"session_id": session_id, "user_id": user_id, "tree_id": tree_id, "map_id": map_id}
+        snapshot = scope_snapshot(self, scope)
+        rows, cutoffs = [], [snapshot.get("cleared_before")]
+        for member in snapshot["scopes"]:
+            current, member_cutoff = self._local_questions(**member, limit=limit, before=before, include_pending=include_pending)
+            rows.extend(current)
+            cutoffs.append(member_cutoff)
+        cutoff = max((value for value in cutoffs if value), key=_time, default=None)
+        rows = [row for row in rows if not cutoff or _time(row["created_at"]) > _time(cutoff)]
+        return sorted(rows, key=lambda row: (_time(row["created_at"]), row.get("client_request_id", "")))[-limit:], cutoff
+
+    def _local_questions(self, session_id, user_id=None, tree_id=None, map_id=None, limit=10, before=None, include_pending=False):
         scope = {"session_id": session_id, "user_id": user_id, "tree_id": tree_id, "map_id": map_id}
         state = self._state(scope)
         rows = []
@@ -480,9 +539,13 @@ class KnowledgeQuestionStore:
     def clear(self, session_id, user_id=None, tree_id=None, map_id=None, clear_history=None):
         scope = {"session_id": session_id, "user_id": user_id, "tree_id": tree_id, "map_id": map_id}
         gate = self._session_path(scope)
-        with _generation_lock(str(gate)), _archive_lock(gate):
+        with self._classroom_lock(scope) as members:
             state = self._state(scope)
-            cutoff = max(datetime.now(timezone.utc), _time(state["last_accepted_at"]) if state.get("last_accepted_at") else datetime.min.replace(tzinfo=timezone.utc))
+            cutoff = max([datetime.now(timezone.utc)] + [_time(self._state(member)["last_accepted_at"])
+                for member in members if self._state(member).get("last_accepted_at")])
+            from run.services.question_scopes import scope_snapshot
+            previous_cutoff = scope_snapshot(self, scope).get("cleared_before")
+            if previous_cutoff: cutoff = max(cutoff, _time(previous_cutoff))
             _atomic_write_json(str(gate), {**state, "version": 1, "scope": scope,
                 "cleared_before": cutoff.isoformat(), "clear_delivered": False})
             if clear_history is not None: clear_history()
@@ -490,6 +553,7 @@ class KnowledgeQuestionStore:
 
     def try_clear(self, scope):
         from run.services.knowledge_trajectory import clear_session
+        from run.services.question_scopes import scope_snapshot
         gate = self._session_path(scope)
         delivery_lock = gate.with_name(gate.stem + "_clear.json")
         try:
@@ -498,7 +562,15 @@ class KnowledgeQuestionStore:
                 if state.get("clear_delivered"): return True
                 cutoff = state.get("cleared_before")
                 if not cutoff: return True
-                if not clear_session(**scope, cleared_before=cutoff): return False
+                snapshot = scope_snapshot(self, scope, refresh=os.getenv("LEARNING_DB_DISABLE") != "1")
+                if snapshot.get("cleared_before") and _time(snapshot["cleared_before"]) > _time(cutoff):
+                    cutoff = snapshot["cleared_before"]
+                    with _generation_lock(str(gate)), _archive_lock(gate):
+                        current = self._state(scope)
+                        if _time(current["cleared_before"]) > _time(cutoff): return False
+                        _atomic_write_json(str(gate), {**current, "cleared_before": cutoff, "clear_delivered": False})
+                for member in snapshot["scopes"]:
+                    if not clear_session(**member, cleared_before=cutoff): return False
                 with _generation_lock(str(gate)), _archive_lock(gate):
                     current = self._state(scope)
                     if current.get("cleared_before") != cutoff: return False
@@ -509,10 +581,29 @@ class KnowledgeQuestionStore:
             return False
 
     def replay(self, answer, finish_analysis=None, limit=10):
+        if not self.origin_scan_complete:
+            # Once per worker startup, enqueue old proven deliveries for bounded, model-free SQL enrichment.
+            # This scan runs in the existing background thread, never in a classroom request.
+            for receipt_path in (self.directory / "jobs").glob("*/*/delivery.json"):
+                identity = receipt_path.parent.parent.name + "." + receipt_path.parent.name
+                try:
+                    _, job = self._read(identity)
+                    if type(job["request"].get("user_id")) is not int or job["request"]["user_id"] <= 0: continue
+                    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                    if receipt.get("archive_origin_sha256") == _hash([job["client_request_id"], job["request"]]): continue
+                    if receipt.get("version") != 1 or receipt.get("identity") != identity or receipt.get("input_sha256") != job["input_sha256"] or receipt.get("result_sha256") != _hash(self.result(identity)):
+                        raise ValueError("Invalid legacy delivery receipt; retained")
+                    _atomic_write_json(str(self._pending_path(identity, "delivery_pending")),
+                        {"version": 1, "identity": identity, "input_sha256": job["input_sha256"]})
+                except QuestionCleared: continue
+                except Exception as error:
+                    print("[knowledge_questions] origin upgrade retained", identity, type(error).__name__)
+            self.origin_scan_complete = True
         # Only durable pending directories are scanned; completed history stays out of the hot path.
         paths = sorted((self.directory / "pending").glob("*/*.json"))
         paths += sorted((self.directory / "delivery_pending").glob("*/*.json"))
         paths += sorted((self.directory / "analysis_pending").glob("*/*.json"))
+        paths = [path for path in paths if not path.name.startswith(".tmp_")]
         if paths:
             start = self.cursor % len(paths)
             window = [paths[(start + offset) % len(paths)] for offset in range(min(limit, len(paths)))]

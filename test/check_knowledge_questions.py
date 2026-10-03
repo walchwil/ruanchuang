@@ -58,6 +58,9 @@ class KnowledgeQuestionCheck(unittest.TestCase):
         self.clear_patch = patch("run.services.knowledge_trajectory.requests_session_for_url", self.transport)
         self.clear_patch.start()
         self.addCleanup(self.clear_patch.stop)
+        self.scope_patch = patch("run.services.question_scopes.requests_session_for_url", self.transport)
+        self.scope_patch.start()
+        self.addCleanup(self.scope_patch.stop)
 
     def transport(self, url):
         client = self.client
@@ -181,6 +184,232 @@ class KnowledgeQuestionCheck(unittest.TestCase):
         bad["archive_request"]["n_qa_results"] = 5
         self.assertEqual(self.client.post("/api/v1/knowledge-tree/questions", json=bad).status_code, 409)
         self.assertEqual(self.client.post("/api/v1/knowledge-tree/questions", json=old).json()["id"], first.json()["id"])
+
+    def test_uploaded_tree_links_owned_original_scopes_history_context_and_clears(self):
+        import hashlib
+        from run.services.knowledge_questions import KnowledgeQuestionStore, QuestionCleared
+        from run.services.knowledge_trajectory import load_recent_questions
+        local_id = "phone-local-" + self.folder.name
+        local = {"session_id": f"tree_chat_{local_id}_1", "user_id": 1, "tree_id": "root", "map_id": None}
+        old_request = self.request("before-map-upload", save_analysis=True, **local)
+        old = self.store.accept(old_request)
+        self.store.run(old, self.answer)
+        self.assertTrue(self.store.deliver(old))  # The map receipt does not exist yet.
+        from learning_qa import LearningQASystem
+        with patch.object(LearningQASystem, "_init_llm_client"):
+            qa = LearningQASystem(chroma_path=str(self.folder / "linked-vectors"), owned=True)
+        analysis_id = self.store.analyze(old, lambda _: "preserved earlier analysis", qa.save_learning_analysis)
+        self.assertNotIn("mapId", qa.learning_search.collection.get(ids=[analysis_id], include=["metadatas"])["metadatas"][0])
+        old_path, _ = self.store._read(old)
+        immutable = {name: (old_path / name).read_bytes() for name in ("request.json", "result.json")}
+        body = {"user_id": 1, "client_request_id": hashlib.sha256(local_id.encode()).hexdigest(), "map_json": {"id": "root", "title": "same title"}}
+        uploaded = self.client.post("/api/v1/knowledge-maps", json=body)
+        self.assertEqual(uploaded.status_code, 200, uploaded.text)
+        map_id = uploaded.json()["id"]
+        canonical = {**local, "map_id": map_id, "session_id": f"tree_chat_server_{map_id}_1"}
+        # Existing verified origins survive the two-column lookup upgrade without a retry/model call.
+        from database import engine, ensure_schema_compatibility
+        from sqlalchemy import text
+        with engine.begin() as connection:
+            connection.execute(text("DROP INDEX idx_question_session_origin"))
+            connection.execute(text("ALTER TABLE knowledge_tree_sessions DROP COLUMN archive_map_request_id"))
+            connection.execute(text("ALTER TABLE knowledge_tree_sessions DROP COLUMN archive_session_id"))
+        ensure_schema_compatibility()
+        ensure_schema_compatibility()
+        new = self.store.accept(self.request("after-map-upload", **canonical))
+        self.store.run(new, self.answer)
+        self.assertTrue(self.store.deliver(new))
+        with patch("run.services.question_history.requests_session_for_url", self.transport):
+            # Reproduce the original single-scope reader: it loses the earlier question.
+            self.assertEqual([row["requestId"] for row in self.store._chat_history(**canonical, node_id="current", restore_sql=True)["items"]], ["after-map-upload"])
+            self.assertEqual({row["requestId"] for row in self.store.chat_history(**canonical, node_id="current", restore_sql=True)["items"]}, {"before-map-upload", "after-map-upload"})
+            seen, cursor = [], None
+            while True:
+                page = self.store.chat_history(**local, node_id="current", restore_sql=True, limit=1, before=cursor)
+                seen.extend(row["requestId"] for row in page["items"])
+                cursor = page["nextCursor"]
+                if cursor is None: break
+            self.assertEqual(seen, ["after-map-upload", "before-map-upload"])
+            rebuilt = KnowledgeQuestionStore(self.folder / "linked-fresh-archive")
+            self.assertEqual(len(rebuilt.chat_history(**canonical, node_id="current", restore_sql=True)["items"]), 2)
+            self.assertEqual(rebuilt.accept(old_request), old)
+            self.assertEqual(rebuilt.run(old, lambda _: self.fail("linked SQL recovery must not regenerate"))["answer"], "substitute answer")
+            with self.assertRaisesRegex(RuntimeError, "SQL-only"):
+                rebuilt.analyze(old, lambda _: self.fail("missing SQL-only analysis inputs must not cause a new model call"), qa.save_learning_analysis)
+            context = load_recent_questions(**canonical, store=self.store)
+            self.assertEqual(len(context), 2)
+            self.assertEqual(self.store.rebuild_analysis_index(lambda _: qa), 1)
+            vector = qa.learning_search.collection.get(ids=[analysis_id], include=["metadatas", "documents"])
+            self.assertEqual(vector["metadatas"][0]["mapId"], map_id)
+            self.assertEqual(vector["documents"], ["preserved earlier analysis"])
+            for name, body in immutable.items(): self.assertEqual((old_path / name).read_bytes(), body)
+            with patch("run.services.question_scopes.requests_session_for_url", side_effect=OSError("offline SQL")):
+                self.assertEqual(len(load_recent_questions(**canonical, store=self.store)), 2)
+                with self.assertRaises(OSError): self.store.chat_history(**canonical, node_id="current", restore_sql=True)
+            # Clear before this new archive knows its local scope; discovery must carry the clear over.
+            clean = KnowledgeQuestionStore(self.folder / "clear-before-discovery")
+            clean.hide_chat(**canonical, node_id="current", clear_id="hide-original", request_ids=["before-map-upload"])
+            self.assertEqual([row["requestId"] for row in clean.chat_history(**canonical, node_id="current", restore_sql=True)["items"]], ["after-map-upload"])
+            self.assertEqual([row["requestId"] for row in clean.chat_history(**local, node_id="current", restore_sql=True)["items"]], ["after-map-upload"])
+            earlier = self.store.accept(self.request("earlier-linked-pending", query="earlier linked", **local))
+            later = self.store.accept(self.request("later-linked-pending", query="later linked", **canonical))
+            calls = []
+            def generate(request):
+                calls.append(request["query"])
+                return self.answer(request)
+            self.store.run(later, generate)
+            self.assertEqual(calls, ["earlier linked", "later linked"])
+            self.assertIsNotNone(self.store.result(earlier))
+            self.assertTrue(self.store.clear(**canonical))
+            self.assertEqual(self.store.chat_history(**local, node_id="current", restore_sql=True)["items"], [])
+            self.assertEqual(self.store.chat_history(**canonical, node_id="current", restore_sql=True)["items"], [])
+            with self.assertRaises(QuestionCleared): self.store.accept(old_request)
+            later = self.store.accept(self.request("after-linked-clear", **local))
+            self.store.run(later, self.answer)
+            self.store.deliver(later)
+            self.assertEqual([row["requestId"] for row in self.store.chat_history(**canonical, node_id="current", restore_sql=True)["items"]], ["after-linked-clear"])
+
+    def test_map_scope_links_require_receipts_and_preserve_account_and_root_boundaries(self):
+        import hashlib
+        from run.services.question_scopes import scope_snapshot
+        local_id = "other-local-" + self.folder.name
+        local = {"session_id": f"tree_chat_{local_id}_1", "user_id": 1, "tree_id": "root", "map_id": None}
+        identity = self.store.accept(self.request("local-question", **local))
+        self.store.run(identity, self.answer)
+        self.store.deliver(identity)
+        unproven = self.client.post("/api/v1/knowledge-maps", json={"user_id": 1, "map_json": {"id": "root", "title": "same title"}}).json()["id"]
+        unrelated = {**local, "session_id": f"tree_chat_server_{unproven}_1", "map_id": unproven}
+        self.assertEqual(scope_snapshot(self.store, unrelated, refresh=True)["scopes"], [unrelated])
+        actual = self.client.post("/api/v1/knowledge-maps", json={"user_id": 1, "client_request_id": hashlib.sha256(local_id.encode()).hexdigest(),
+            "map_json": {"id": "root", "title": "same title"}}).json()["id"]
+        canonical = {**local, "session_id": f"tree_chat_server_{actual}_1", "map_id": actual}
+        self.assertEqual(len(scope_snapshot(self.store, canonical, refresh=True)["scopes"]), 2)
+        wrong_root = {**canonical, "tree_id": "other-root"}
+        self.assertEqual(scope_snapshot(self.store, wrong_root, refresh=True)["scopes"], [wrong_root])
+        wrong_owner = {**canonical, "user_id": 2, "session_id": f"tree_chat_server_{actual}_2"}
+        self.assertEqual(self.client.get("/api/v1/knowledge-tree/scopes", params=wrong_owner).status_code, 410)
+        # Forged metadata cannot bypass the independently stored SQL map receipt.
+        from run.services.question_scopes import _validate
+        with self.assertRaises(ValueError): _validate({"version": 1, "scope": canonical, "scopes": [canonical, local], "proofs": [], "map_id": actual}, canonical)
+
+    def test_background_upgrades_legacy_delivered_origins_and_requires_echo_before_retirement(self):
+        from database import SessionLocal, KnowledgeTreeQuestionRequest
+        from run.services.knowledge_questions import KnowledgeQuestionStore
+        from run.services.elite_ideas_persistence import _atomic_write_json
+        identity = self.store.accept(self.request("legacy-delivery"))
+        self.store.run(identity, self.answer)
+        self.store.deliver(identity)
+        path, _ = self.store._read(identity)
+        receipt_path = path / "delivery.json"
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt.pop("archive_origin_sha256")
+        _atomic_write_json(str(receipt_path), receipt)
+        with SessionLocal() as db:
+            row = db.query(KnowledgeTreeQuestionRequest).one()
+            row.archive_request = row.archive_client_request_id = None
+            db.commit()
+        transport = self.transport
+        def old_echo(url):
+            session = transport(url)
+            post = session.post
+            def omit(*args, **kwargs):
+                response = post(*args, **kwargs)
+                original_json = response.json
+                response.json = lambda: {key: value for key, value in original_json().items() if not key.startswith("archive_")}
+                return response
+            session.post = omit
+            return session
+        rebuilt = KnowledgeQuestionStore(self.store.directory)
+        with patch("run.services.knowledge_questions.requests_session_for_url", old_echo):
+            rebuilt.replay(lambda _: self.fail("origin enrichment must not regenerate"))
+        self.assertTrue(rebuilt._pending_path(identity, "delivery_pending").exists())
+        self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8")), receipt)
+        rebuilt.replay(lambda _: self.fail("origin enrichment must not regenerate"))
+        self.assertFalse(rebuilt._pending_path(identity, "delivery_pending").exists())
+        self.assertEqual(self.counts(), (1, 1))
+        with SessionLocal() as db:
+            row = db.query(KnowledgeTreeQuestionRequest).one()
+            self.assertEqual(row.archive_client_request_id, "legacy-delivery")
+
+    def test_clear_before_any_sql_answer_or_map_upload_keeps_proven_local_tombstone(self):
+        import hashlib
+        from run.services.knowledge_questions import KnowledgeQuestionStore
+        from run.services.question_scopes import scope_snapshot
+        local_id = "clear-unsubmitted-" + self.folder.name
+        local = {"session_id": f"tree_chat_{local_id}_1", "user_id": 1, "tree_id": "root", "map_id": None}
+        old = self.store.accept(self.request("not-delivered-before-clear", **local))
+        self.store.run(old, self.answer)
+        payload = self.store.question(old)
+        self.assertTrue(self.store.clear(**local))
+        uploaded = self.client.post("/api/v1/knowledge-maps", json={"user_id": 1,
+            "client_request_id": hashlib.sha256(local_id.encode()).hexdigest(), "map_json": {"id": "root"}})
+        self.assertEqual(uploaded.status_code, 200, uploaded.text)
+        map_id = uploaded.json()["id"]
+        canonical = {**local, "session_id": f"tree_chat_server_{map_id}_1", "map_id": map_id}
+        fresh = KnowledgeQuestionStore(self.folder / "fresh-clear-scope")
+        links = scope_snapshot(fresh, canonical, refresh=True)
+        self.assertIn(local, links["scopes"])
+        self.assertIsNotNone(links["cleared_before"])
+        self.assertEqual(self.client.post("/api/v1/knowledge-tree/questions", json=payload).status_code, 410)
+        # A new SQL scope also rejects an old accepted event from the same proven classroom.
+        late = fresh.accept(self.request("late-canonical-question", **canonical))
+        fresh.run(late, self.answer)
+        late_payload = fresh.question(late)
+        late_payload["accepted_at"] = payload["accepted_at"]
+        self.assertEqual(self.client.post("/api/v1/knowledge-tree/questions", json=late_payload).status_code, 410)
+        self.assertEqual(self.counts(), (0, 0))
+
+    def test_two_workers_link_during_local_generation_and_serialize_uploaded_question(self):
+        import hashlib
+        import time
+        from run.services.question_scopes import scope_snapshot
+        local_id = "worker-local-" + self.folder.name
+        local = {"session_id": f"tree_chat_{local_id}_1", "user_id": 1, "tree_id": "root", "map_id": None}
+        uploaded = self.client.post("/api/v1/knowledge-maps", json={"user_id": 1,
+            "client_request_id": hashlib.sha256(local_id.encode()).hexdigest(), "map_json": {"id": "root"}})
+        self.assertEqual(uploaded.status_code, 200, uploaded.text)
+        canonical = {**local, "session_id": f"tree_chat_server_{uploaded.json()['id']}_1", "map_id": uploaded.json()["id"]}
+        first = self.store.accept(self.request("worker-first", query="first", **local))
+        second = self.store.accept(self.request("worker-second", query="second", **canonical))
+        script = '''import json,sys,time
+from pathlib import Path
+from run.services.knowledge_questions import KnowledgeQuestionStore
+store=KnowledgeQuestionStore(sys.argv[1])
+log=Path(sys.argv[3]); release=Path(sys.argv[4])
+def answer(request):
+    with log.open('a') as stream:stream.write(request['query']+' start\\n')
+    if request['query']=='first':
+        deadline=time.monotonic()+10
+        while not release.exists() and time.monotonic()<deadline:time.sleep(.01)
+        assert release.exists(), 'release missing'
+    else:
+        rows,_=store.local_questions(**json.loads(sys.argv[5]))
+        assert [row['query'] for row in rows]==['first'], rows
+    return {'query':request['query'],'answer':'worker answer'}
+store.run(sys.argv[2],answer)
+'''
+        log, release = self.folder / "linked-worker.log", self.folder / "linked-worker.release"
+        environment = {**os.environ, "PYTHONPATH": str(ROOT)}
+        def start(identity):
+            return subprocess.Popen([sys.executable, "-c", script, str(self.store.directory), identity, str(log), str(release), json.dumps(canonical)],
+                env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        workers = [start(first)]
+        try:
+            deadline = time.monotonic() + 5
+            while not log.exists() and time.monotonic() < deadline: time.sleep(.01)
+            self.assertTrue(log.exists())
+            # The worker began with just the old local gate. Link hydration must not wait for generation.
+            self.assertEqual(len(scope_snapshot(self.store, local, refresh=True, include_trajectory=True)["scopes"]), 2)
+            self.assertFalse(release.exists())
+            workers.append(start(second))
+            time.sleep(.2)
+            self.assertEqual(log.read_text().splitlines(), ["first start"])
+        finally:
+            release.write_text("continue")
+            for worker in workers:
+                output, error = worker.communicate(timeout=15)
+                self.assertEqual(worker.returncode, 0, error.decode(errors="replace"))
+        self.assertEqual(log.read_text().splitlines(), ["first start", "second start"])
 
     def test_explicit_node_history_paginates_beyond_recent_window_and_validates_archives(self):
         expected = []

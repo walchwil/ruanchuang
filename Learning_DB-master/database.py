@@ -140,6 +140,9 @@ class KnowledgeTreeSession(Base):
     started_at = Column(DateTime, nullable=False, default=datetime.utcnow)
     last_active_at = Column(DateTime, nullable=False, default=datetime.utcnow)
     cleared_at = Column(DateTime().with_variant(DATETIME(fsp=6), "mysql"), nullable=True)
+    archive_session_id = Column(String(255), nullable=True)
+    archive_map_request_id = Column(String(64), nullable=True)
+    __table_args__ = (Index("idx_question_session_origin", "user_id", "tree_id", "archive_map_request_id"),)
 
     questions = relationship(
         "KnowledgeTreeQuestion",
@@ -506,6 +509,8 @@ def ensure_schema_compatibility() -> None:
     migrations = {
         "knowledge_tree_sessions": {
             "cleared_at": "ALTER TABLE knowledge_tree_sessions ADD COLUMN cleared_at " + ("DATETIME(6)" if engine.dialect.name == "mysql" else "DATETIME"),
+            "archive_session_id": "ALTER TABLE knowledge_tree_sessions ADD COLUMN archive_session_id VARCHAR(255)",
+            "archive_map_request_id": "ALTER TABLE knowledge_tree_sessions ADD COLUMN archive_map_request_id VARCHAR(64)",
         },
         "knowledge_maps": {
             "title": "ALTER TABLE knowledge_maps ADD COLUMN title TEXT",
@@ -541,6 +546,7 @@ def ensure_schema_compatibility() -> None:
         "knowledge_tree_questions": ("idx_knowledge_tree_questions_tree_id", "tree_id"),
     }
     for table_name, index_name, columns in (
+        ("knowledge_tree_sessions", "idx_question_session_origin", ["user_id", "tree_id", "archive_map_request_id"]),
         ("daily_briefs", "idx_daily_briefs_user_created_id", ["user_id", "created_at", "id"]),
         ("daily_brief_requests", "idx_daily_brief_requests_user_brief", ["user_id", "daily_brief_id"]),
     ):
@@ -583,3 +589,31 @@ def ensure_schema_compatibility() -> None:
         with engine.begin() as connection:
             for statement in statements:
                 connection.execute(text(statement))
+    _restore_session_origins()
+
+
+def _restore_session_origins():
+    """Fill new lookup columns only from previously verified immutable SQL origin receipts."""
+    from question_provenance import digest, sql_session_key, local_map_request_id
+    with SessionLocal() as db:
+        while True:
+            rows = db.query(KnowledgeTreeQuestionRequest, KnowledgeTreeSession).join(KnowledgeTreeQuestion,
+                KnowledgeTreeQuestionRequest.question_id == KnowledgeTreeQuestion.id).join(KnowledgeTreeSession,
+                KnowledgeTreeQuestion.session_id == KnowledgeTreeSession.id).filter(
+                KnowledgeTreeSession.archive_session_id.is_(None), KnowledgeTreeQuestionRequest.archive_client_request_id.isnot(None),
+                KnowledgeTreeQuestionRequest.archive_request.isnot(None)).limit(100).all()
+            if not rows: break
+            for receipt, session in rows:
+                request = receipt.archive_request
+                if not isinstance(request, dict): raise ValueError("Invalid historical question origin; retained")
+                scope = {key: request.get(key) for key in ("user_id", "tree_id", "map_id", "session_id")}
+                identity = digest(scope) + "." + digest([scope, receipt.archive_client_request_id])
+                if (scope["user_id"] != receipt.user_id or scope["user_id"] != session.user_id or scope["tree_id"] != session.tree_id or not isinstance(scope["session_id"], str) or
+                    sql_session_key(scope) != session.session_id or receipt.session_key != session.session_id or digest(identity) != receipt.client_request_id):
+                    raise ValueError("Historical question origin conflicts with SQL session; retained")
+                raw = scope["session_id"]
+                origin = local_map_request_id(raw, scope["user_id"], scope["map_id"])
+                if session.archive_session_id is not None and (session.archive_session_id != raw or session.archive_map_request_id != origin):
+                    raise ValueError("Historical session origins conflict; retained")
+                session.archive_session_id, session.archive_map_request_id = raw, origin
+            db.commit()

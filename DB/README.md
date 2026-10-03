@@ -193,3 +193,45 @@ does not backfill every historical archive automatically. Without original
 provenance, SQL-only recovery cannot invent the old mobile UUID or analysis.
 Local-tree to uploaded-tree session continuity still needs verified map receipt
 linking. Production deployment and original historical account recovery remain open.
+
+### Uploaded-tree continuity (2026-10-04)
+
+The subsequent upgrade implements verified linking and background origin enrichment.
+Deploy the complete updated Learning_DB first, then the gateway. It adds nullable
+`archive_session_id` / `archive_map_request_id` on `knowledge_tree_sessions`, a
+`(user_id, tree_id, archive_map_request_id)` index, `/knowledge-tree/scopes` and
+original clear-scope parameters. Existing verified SQL origins fill these derived
+lookup fields in repeatable batches of 100; original question facts remain unchanged.
+
+A local tree session links to an uploaded map only when SHA-256(local tree ID)
+matches its owned map creation receipt. Roots, titles and question text alone never
+establish a link. Node history merges member scopes, preserves original request IDs
+and carries node clear receipts across discovery. Whole-classroom clear cutoffs
+also survive a clear before any SQL question or map upload. Late accepted events
+at or before a proved linked cutoff cannot resurrect history.
+
+Cold mobile QA hydration requests a combined, at-most-ten-question trajectory in
+one SQL call with 0.05/0.25-second connect/read timeouts. Hot QA reads cached proof
+and bounded local trajectory windows. Linked generation acquires existing member
+locks in fixed order and drains earlier accepted pending questions across scopes.
+Analysis index repair retains the original document ID/text and assigns only the
+proved map scope. SQL-only answers without original analysis inputs do not trigger
+new optional model generation during recovery.
+
+The existing background replay thread scans legacy delivery receipts once per
+worker startup and queues valid owned origins for bounded SQL enrichment. Missing
+origin echoes retain the queue. Cleared, corrupt and unknown-owner sources remain
+intact; an old mobile UUID absent from all original provenance cannot be invented.
+
+Current backend evidence: questions 22, real gateway/scope checks 8, legacy recovery
+4, authorization 12, isolated MySQL 10 (56 total, all passed). Two real independent
+Windows processes exercised linking during an in-flight local generation and the
+following uploaded-scope question's ordered context. MySQL exercised the real join
+and dropped/rebuilt lookup columns/index while preserving original relations.
+The test server is stopped. Development SQLite was backed up under `backups/`,
+migrated twice and checked for integrity and unchanged original row contents.
+
+This does not constitute production deployment, measured TTFT/recall, Android
+runtime acceptance of this new linked chain, full UI/long-term storage acceptance,
+or historical account-registry recovery. The mobile API shape, Room schema and
+APK are unchanged; earlier Android evidence is recorded separately.

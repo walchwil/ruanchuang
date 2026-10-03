@@ -130,12 +130,16 @@ def _answer_knowledge_question(payload):
     request = KnowledgeTreeQARequest(**payload)
     qa = _kt_get_or_create_session(request.session_id, request.user_id, request.tree_id, request.map_id)
     context = {key: getattr(request, key) for key in ("user_id", "map_id", "tree_id", "source", "node_id", "node_path", "node_title")}
+    from run.services.question_scopes import scope_snapshot
+    linked = scope_snapshot(QUESTION_JOBS, QUESTION_JOBS.scope(payload))
+    if linked.get("map_id"): context["map_id"] = linked["map_id"]
     with qa.request_lock:
-        prior, _ = QUESTION_JOBS.local_questions(request.session_id, request.user_id, request.tree_id, request.map_id,
+        prior, cutoff = QUESTION_JOBS.local_questions(request.session_id, request.user_id, request.tree_id, request.map_id,
             before=payload.get("_accepted_at"), include_pending=True)
         entries = {}
         for row in list(getattr(qa, "trajectory_history", [])) + prior:
             created = row.get("created_at")
+            if cutoff and (not created or _question_time(created) <= _question_time(cutoff)): continue
             if created and payload.get("_accepted_at") and _question_time(created) >= _question_time(payload["_accepted_at"]): continue
             entries[(_question_time(created) if created else None, row.get("query"), row.get("node_id"))] = row
         previous = sorted(entries.values(), key=lambda row: _question_time(row.get("created_at") or "0001-01-01T00:00:00+00:00"))[-qa.conversation_history.max_turns:]

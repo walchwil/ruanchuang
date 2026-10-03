@@ -32,12 +32,24 @@ def load_recent_questions(session_id: str, limit: int = 10, user_id=None, tree_i
     if store is None:
         from pathlib import Path
         store = KnowledgeQuestionStore(os.getenv("KNOWLEDGE_QUESTION_DIR") or Path(__file__).resolve().parents[2] / "data/knowledge_questions")
-    local, cutoff = store.local_questions(session_id, user_id, tree_id, map_id, limit=limit)
     remote = []
+    scope = {"session_id": session_id, "user_id": user_id, "tree_id": tree_id, "map_id": map_id}
+    from run.services.question_scopes import mobile_tree_scope, scope_snapshot
+    linked = mobile_tree_scope(scope)
+    remote_cutoff = None
+    if linked and os.getenv("LEARNING_DB_DISABLE") != "1":
+        try:
+            snapshot = scope_snapshot(store, scope, refresh=True, include_trajectory=True)
+            remote, remote_cutoff = snapshot.get("recent_questions", []), snapshot.get("cleared_before")
+        except Exception:
+            pass  # The bounded SQL probe cannot prevent answering with durable local context.
+    local, cutoff = store.local_questions(session_id, user_id, tree_id, map_id, limit=limit)
+    if remote_cutoff and (not cutoff or _time(remote_cutoff) > _time(cutoff)): cutoff = remote_cutoff
     scoped = scoped_session_id(session_id, user_id, tree_id, map_id)
     candidates = [scoped] if scoped == session_id else [scoped, session_id]
     try:
         for identity in candidates:
+            if linked: break  # The owned linked trajectory is fetched in one bounded SQL request above.
             if os.getenv("LEARNING_DB_DISABLE") == "1": break
             url = f"{_base_url()}/knowledge-tree/sessions/{quote(identity, safe='')}/questions"
             with requests_session_for_url(url) as session:
@@ -102,7 +114,8 @@ def clear_session(session_id: str, user_id=None, tree_id=None, map_id=None, clea
                     return False
                 if cleared_before and probe.headers.get("X-Knowledge-Clear-Receipt") != "1": return False
                 response = session.delete(url, params={"user_id": user_id, "tree_id": tree_id,
-                    "cleared_before": cleared_before}, timeout=(0.15, 1.0))
+                    "cleared_before": cleared_before, "archive_session_id": session_id,
+                    "archive_map_id": map_id}, timeout=(0.15, 1.0))
             # An older server must not silently delete unscoped history.
             results.append(response.ok and response.headers.get("X-Knowledge-Session-Scope") == "1")
             if cleared_before:

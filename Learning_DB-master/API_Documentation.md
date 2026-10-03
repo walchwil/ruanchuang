@@ -867,3 +867,13 @@ Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
 2. 所有文本字段应避免SQL注入和XSS攻击
 3. 文件上传功能需要额外的安全验证
 4. 在生产环境中应启用HTTPS
+
+## 知识树提问原信息与上传后的会话关系（2026-10-04）
+
+以下路径同样位于 `/api/v1`，使用已有 JWT 账号隔离或内部服务凭据。
+
+- `POST /knowledge-tree/questions` 接受可选 `archive_client_request_id`（手机原请求编号）和 `archive_request`（不可变网关原请求）。必须与账号、原作用域、节点输入、SQL 会话和接收回执哈希一致。可补齐旧空信息，不能覆盖已保存的原信息；旧请求事实哈希保持兼容。响应及 `/knowledge-tree/sessions/{session_id}/archive` 回传原信息。
+- `GET /knowledge-tree/scopes` 参数为 `session_id`、`user_id`、`tree_id`、可选 `map_id` 和 `include_trajectory`。返回 `version=1`、原 `scope`、验证后的 `scopes`、地图上传回执 `proofs`；已连接时返回 `map_id`、共享 `cleared_before`，按需返回最多 10 条 `recent_questions`。仅用同账号的地图创建回执连接本地树与服务器树，不按标题连接。没有上传回执时只返回当前作用域；已删除或不属于该账号的地图不能建立关系。
+- `DELETE /knowledge-tree/sessions/{session_id}` 可带 `archive_session_id`、`archive_map_id`，保留清空之前使用的原作用域。原会话必须与 scoped 会话键或旧 raw 会话一致；清空墓碑保留此信息，使没有 SQL 回答时的清空也能在随后上传地图后追溯。旧参数仍可用。
+
+先部署本服务的增量 schema、新 API 和原信息回传，再部署新网关。新网关仅在服务器确认完整原信息时退休投递待办。移动端节点历史的请求/响应外形保持不变。

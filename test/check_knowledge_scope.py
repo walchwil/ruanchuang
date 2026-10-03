@@ -168,8 +168,8 @@ class KnowledgeScopeCheck(unittest.TestCase):
         self.factory.start()
         self.addCleanup(self.factory.stop)
         from run.services import knowledge_questions, knowledge_trajectory
-        from run.services import question_history
-        for module in (knowledge_questions, knowledge_trajectory, question_history):
+        from run.services import question_history, question_scopes
+        for module in (knowledge_questions, knowledge_trajectory, question_history, question_scopes):
             transport = patch.object(module, "requests_session_for_url", self.gateway_transport)
             transport.start()
             self.addCleanup(transport.stop)
@@ -191,6 +191,42 @@ class KnowledgeScopeCheck(unittest.TestCase):
             self.assertEqual(client.post("/knowledge_tree/history/clear", json={**payload, "userId": 2}).status_code, 200)
             self.assertEqual(len(client.post("/knowledge_tree/history", json=payload).json()["data"]["questionTrajectory"]), 1)
             self.assertEqual(client.post("/api/v1/qa/ask", json={**payload, "userId": 0}).status_code, 422)
+
+    def test_actual_answer_uses_verified_uploaded_map_and_clears_other_hot_scope_context(self):
+        import hashlib
+        from run.services.knowledge_trajectory import load_recent_questions
+        client, namespace = self.routes()
+        namespace["_load_recent_knowledge_questions"] = load_recent_questions
+        local_id = "scope-route-local"
+        local_session = f"tree_chat_{local_id}_1"
+        uploaded = self.client.post("/api/v1/knowledge-maps", json={"user_id": 1,
+            "client_request_id": hashlib.sha256(local_id.encode()).hexdigest(), "map_json": {"id": "root"}})
+        self.assertEqual(uploaded.status_code, 200, uploaded.text)
+        map_id = uploaded.json()["id"]
+        raw = {"sessionId": local_session, "query": "original before new identity", "userId": 1, "treeId": "root",
+            "nodeId": "node", "requestId": "mobile-local", "saveAnalysis": False}
+        canonical = {**raw, "sessionId": f"tree_chat_server_{map_id}_1", "mapId": map_id,
+            "query": "follow up", "requestId": "mobile-uploaded"}
+        with client:
+            qa = namespace["_kt_get_or_create_session"](local_session, 1, "root", None)
+            seen = []
+            original_answer = qa.answer
+            def record(**kwargs):
+                seen.append(kwargs)
+                return original_answer(**kwargs)
+            qa.answer = record
+            first = client.post("/api/v1/qa/ask", json=raw)
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertEqual(seen[-1]["node_context"]["map_id"], map_id)
+            second = client.post("/api/v1/qa/ask", json=canonical)
+            self.assertEqual(second.status_code, 200, second.text)
+            self.assertEqual(namespace["_kt_get_or_create_session"](canonical["sessionId"], 1, "root", map_id).trajectory_history[0]["query"], raw["query"])
+            self.assertEqual(client.post("/knowledge_tree/history/clear", json=canonical).status_code, 200)
+            later = client.post("/api/v1/qa/ask", json={**raw, "query": "new input after clear", "requestId": "new-mobile-local"})
+            self.assertEqual(later.status_code, 200, later.text)
+            self.assertEqual(seen[-1]["trajectory"], [])
+            # The immutable wire request remains local/mapless; only proven retrieval scope changes.
+            self.assertIsNone(first.json()["data"]["acknowledgedRequest"]["mapId"])
 
     def test_actual_startup_recovers_accepted_question_and_stable_retry_uses_checkpoint(self):
         import time

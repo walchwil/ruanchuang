@@ -3,14 +3,70 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from database import get_db
-from database import UserInformation, KnowledgeTreeSession, KnowledgeTreeQuestion, KnowledgeTreeQuestionRequest
+from database import UserInformation, KnowledgeTreeSession, KnowledgeTreeQuestion, KnowledgeTreeQuestionRequest, KnowledgeMap, KnowledgeMapRequest
 from typing import List, Optional
 from datetime import datetime, timezone
 import hashlib
 import json
+from question_provenance import digest, sql_session_key, local_map_request_id as _local_map_request_id
 from api_schemas import KnowledgeTreeQuestionCreate, KnowledgeTreeQuestionResponse, KnowledgeTreeSessionResponse, KnowledgeTreeSessionUpsert
 
 router = APIRouter()
+
+
+def _bind_session_origin(session, original):
+    raw = original["session_id"]
+    receipt = _local_map_request_id(raw, original["user_id"], original.get("map_id"))
+    if session.archive_session_id is not None and (session.archive_session_id != raw or session.archive_map_request_id != receipt):
+        raise HTTPException(409, "Original session identity is immutable")
+    session.archive_session_id, session.archive_map_request_id = raw, receipt
+
+
+@router.get("/knowledge-tree/scopes")
+def linked_question_scopes(session_id: str, user_id: int = Query(..., ge=1), tree_id: str = Query(...),
+    map_id: Optional[int] = Query(None, ge=1), include_trajectory: bool = False, db: Session = Depends(get_db)):
+    scope = {"user_id": user_id, "tree_id": tree_id, "map_id": map_id, "session_id": session_id}
+    receipt_id = _local_map_request_id(session_id, user_id, map_id)
+    if receipt_id:
+        receipt = db.get(KnowledgeMapRequest, (user_id, receipt_id))
+        if receipt is None: return {"version": 1, "scope": scope, "scopes": [scope], "proofs": []}
+        map_id = receipt.knowledge_map_id
+    elif session_id != f"tree_chat_server_{map_id}_{user_id}" or map_id is None:
+        return {"version": 1, "scope": scope, "scopes": [scope], "proofs": []}
+    owned_map = db.query(KnowledgeMap.id).filter_by(id=map_id, user_id=user_id).first() if map_id else None
+    if owned_map is None: raise HTTPException(410, "Linked knowledge map no longer exists for this account")
+    canonical = {**scope, "map_id": map_id, "session_id": f"tree_chat_server_{map_id}_{user_id}"}
+    scopes, proofs = [scope], []
+    if canonical != scope: scopes.append(canonical)
+    if receipt_id: proofs.append({"session_id": session_id, "client_request_id": receipt_id})
+    origins = db.query(KnowledgeTreeSession.archive_session_id, KnowledgeTreeSession.archive_map_request_id).join(
+        KnowledgeMapRequest, (KnowledgeMapRequest.user_id == KnowledgeTreeSession.user_id) &
+        (KnowledgeMapRequest.client_request_id == KnowledgeTreeSession.archive_map_request_id)).filter(
+        KnowledgeTreeSession.user_id == user_id, KnowledgeTreeSession.tree_id == tree_id,
+        KnowledgeMapRequest.knowledge_map_id == map_id).all()
+    for raw, origin in origins:
+        if _local_map_request_id(raw, user_id) != origin: raise HTTPException(409, "Invalid stored map/session provenance")
+        member = {**scope, "map_id": None, "session_id": raw}
+        if member not in scopes: scopes.append(member)
+        proof = {"session_id": raw, "client_request_id": origin}
+        if proof not in proofs: proofs.append(proof)
+    keys = []
+    for member in scopes:
+        raw = member["session_id"]
+        scoped = sql_session_key(member)
+        keys.extend([raw, scoped])
+    sessions = db.query(KnowledgeTreeSession).filter(KnowledgeTreeSession.session_id.in_(keys),
+        KnowledgeTreeSession.user_id == user_id, KnowledgeTreeSession.tree_id == tree_id).all()
+    cutoff = max((item.cleared_at for item in sessions if item.cleared_at), default=None)
+    recent = []
+    if include_trajectory and sessions:
+        rows = db.query(KnowledgeTreeQuestion).filter(KnowledgeTreeQuestion.session_id.in_([item.id for item in sessions]),
+            KnowledgeTreeQuestion.user_id == user_id, KnowledgeTreeQuestion.tree_id == tree_id)
+        if cutoff: rows = rows.filter(KnowledgeTreeQuestion.created_at > cutoff)
+        recent = [_question_payload(item) for item in reversed(rows.order_by(KnowledgeTreeQuestion.created_at.desc(),
+            KnowledgeTreeQuestion.id.desc()).limit(10).all())]
+    return {"version": 1, "scope": scope, "scopes": scopes, "proofs": proofs, "map_id": map_id,
+        "recent_questions": recent, "cleared_before": cutoff.isoformat() if cutoff else None}
 
 
 def _archive_origin(payload):
@@ -22,10 +78,8 @@ def _archive_origin(payload):
     scope = {key: original.get(key) for key in ("user_id", "tree_id", "map_id", "session_id")}
     if type(scope["user_id"]) is not int or scope["user_id"] <= 0 or not isinstance(scope["session_id"], str) or not scope["session_id"] or (scope["map_id"] is not None and (type(scope["map_id"]) is not int or scope["map_id"] <= 0)):
         raise HTTPException(400, "Invalid original question scope")
-    digest = lambda value: hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     identity = digest(scope) + "." + digest([scope, client_id])
-    scoped = "kt1_" + hashlib.sha256(json.dumps([scope["user_id"], str(scope["tree_id"] or "").strip(), scope["map_id"], scope["session_id"]],
-        ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    scoped = sql_session_key(scope)
     path = original.get("node_path")
     path = " > ".join(path) if isinstance(path, list) and all(isinstance(part, str) for part in path) else path
     if digest(identity) != payload.client_request_id or scoped != payload.session_id or path != payload.node_path or any(
@@ -180,12 +234,18 @@ def archive_questions(session_id: str, user_id: int = Query(..., ge=1), tree_id:
 
 @router.delete("/knowledge-tree/sessions/{session_id}")
 def delete_knowledge_tree_session(session_id: str, response: Response, user_id: Optional[int] = Query(None, ge=1),
-    tree_id: Optional[str] = None, cleared_before: Optional[datetime] = None, db: Session = Depends(get_db)):
+    tree_id: Optional[str] = None, cleared_before: Optional[datetime] = None,
+    archive_session_id: Optional[str] = Query(None, max_length=255), archive_map_id: Optional[int] = Query(None, ge=1),
+    db: Session = Depends(get_db)):
     cutoff = cleared_before or datetime.utcnow()
     if cutoff.tzinfo:
         cutoff = cutoff.astimezone(timezone.utc).replace(tzinfo=None)
     response.headers["X-Knowledge-Session-Scope"] = "1"
     response.headers["X-Knowledge-Clear-Receipt"] = "1"
+    origin = {"session_id": archive_session_id, "user_id": user_id, "tree_id": tree_id, "map_id": archive_map_id}
+    if archive_session_id is not None and (type(user_id) is not int or user_id <= 0 or not tree_id or
+        session_id not in (archive_session_id, sql_session_key(origin))):
+        raise HTTPException(409, "Clear origin does not match its scoped session")
     session = db.query(KnowledgeTreeSession).filter_by(session_id=session_id).with_for_update().first()
     if session is not None and (session.user_id != user_id or (tree_id is not None and session.tree_id != tree_id)):
         return {"session_id": session_id, "deleted": False, "cleared_before": cutoff.isoformat()}
@@ -195,6 +255,7 @@ def delete_knowledge_tree_session(session_id: str, response: Response, user_id: 
         session = KnowledgeTreeSession(session_id=session_id, user_id=user_id, tree_id=tree_id, question_count=0)
         db.add(session)
         db.flush()
+    if archive_session_id is not None: _bind_session_origin(session, origin)
     session.cleared_at = max(session.cleared_at or cutoff, cutoff)
     questions = db.query(KnowledgeTreeQuestion).filter(KnowledgeTreeQuestion.session_id == session.id,
         KnowledgeTreeQuestion.created_at <= session.cleared_at).all()
@@ -248,6 +309,7 @@ def _record_question_once(payload, db):
                     raise HTTPException(409, "Original question metadata is immutable")
                 receipt.archive_request = original
                 receipt.archive_client_request_id = payload.archive_client_request_id
+                _bind_session_origin(question.session, original)
                 db.commit()
             return {**_question_payload(question), **_receipt_payload(receipt)}
     session = (
@@ -274,10 +336,18 @@ def _record_question_once(payload, db):
     elif session.user_id != payload.user_id or session.tree_id != payload.tree_id:
         raise HTTPException(409, "Session belongs to a different account or tree")
 
+    if original is not None: _bind_session_origin(session, original)
+
     accepted = payload.accepted_at or now
     if accepted.tzinfo:
         accepted = accepted.astimezone(timezone.utc).replace(tzinfo=None)
-    if session.cleared_at is not None and accepted <= session.cleared_at:
+    linked_cutoff = session.cleared_at
+    if original is not None:
+        links = linked_question_scopes(session_id=original["session_id"], user_id=payload.user_id, tree_id=payload.tree_id,
+            map_id=original.get("map_id"), include_trajectory=False, db=db)
+        if links.get("cleared_before"):
+            linked_cutoff = max(linked_cutoff or datetime.min, datetime.fromisoformat(links["cleared_before"]))
+    if linked_cutoff is not None and accepted <= linked_cutoff:
         raise HTTPException(410, "Question was accepted before this history was cleared", headers={"X-Knowledge-Question-Receipt": "1"})
     next_turn = int(session.question_count or 0) + 1
     question = KnowledgeTreeQuestion(

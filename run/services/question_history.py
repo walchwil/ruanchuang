@@ -96,7 +96,7 @@ def _restore_row(store, scope, row, node_id, receipt_index):
         if result is None:
             result = _result_from_sql(row)
             _atomic_write_json(str(path / "result.json"), {"version": 1, "input_sha256": job["input_sha256"],
-                "result_sha256": _hash(result), "result": result})
+                "result_sha256": _hash(result), "result": result, "origin": "sql"})
         if not (path / "request.json").exists(): _atomic_write_json(str(path / "request.json"), job)
 
     # Prior versions imported the SQL receipt hash as a new request ID. Retain its bytes,
@@ -119,7 +119,8 @@ def restore_sql_history(store, scope, node_id):
     from run.services.knowledge_questions import _hash, _time
     scoped = scoped_session_id(scope["session_id"], scope["user_id"], scope["tree_id"], scope["map_id"])
     candidates = list(dict.fromkeys([scoped, scope["session_id"]]))
-    cutoff = None
+    from run.services.question_scopes import scope_snapshot
+    cutoff = scope_snapshot(store, scope).get("cleared_before") or store._state(scope).get("cleared_before")
     scope_path = store.directory / "jobs" / _hash(scope)
     receipt_index = {_hash(_hash(scope) + "." + path.name): _hash(scope) + "." + path.name
         for path in scope_path.glob("*") if path.is_dir() and re.fullmatch(r"[a-f0-9]{64}", path.name)}
@@ -149,7 +150,7 @@ def restore_sql_history(store, scope, node_id):
                 for row in payload["items"]:
                     if row.get("session_id") != session_id or row.get("user_id") != scope["user_id"] or row.get("tree_id") != scope["tree_id"] or row.get("node_id") != node_id or type(row.get("id")) is not int or row["id"] <= cursor["after_id"]:
                         raise ValueError("SQL question scope/cursor mismatch")
-                    if isinstance(row.get("answer"), str):
+                    if isinstance(row.get("answer"), str) and (not cutoff or _time(row["created_at"]) > _time(cutoff)):
                         identity = _restore_row(store, scope, row, node_id, receipt_index)
                         if identity not in cursor["archives"]: cursor["archives"].append(identity)
                     cursor["after_id"] = row["id"]

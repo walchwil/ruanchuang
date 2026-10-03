@@ -156,6 +156,41 @@ class MySQLCheck(unittest.TestCase):
                     self.assertEqual(cursor.fetchone()[0], 1)
                     cursor.execute("SELECT RELEASE_LOCK(%s)", (key,))
 
+    def test_mysql_uploaded_tree_scope_join_and_repeatable_origin_lookup_upgrade(self):
+        import hashlib
+        from sqlalchemy import text, inspect
+        from database import ensure_schema_compatibility
+        from run.services.knowledge_questions import KnowledgeQuestionStore
+        local_id = "mysql-local-" + str(time.time_ns())
+        request = {"session_id": f"tree_chat_{local_id}_1", "user_id": 1, "tree_id": "课程根节点", "map_id": None,
+            "node_id": "node", "query": "之前的问题", "save_analysis": False, "client_request_id": "original-local"}
+        store = KnowledgeQuestionStore(Path(self.files.name) / local_id)
+        identity = store.accept(request)
+        store.run(identity, lambda value: {"query": value["query"], "answer": "原始回答"})
+        posted = self.client.post("/api/v1/knowledge-tree/questions", headers=self.headers, json=store.question(identity))
+        self.assertEqual(posted.status_code, 200, posted.text)
+        body = {"user_id": 1, "client_request_id": hashlib.sha256(local_id.encode()).hexdigest(), "map_json": {"id": request["tree_id"]}}
+        uploaded = self.client.post("/api/v1/knowledge-maps", headers=self.headers, json=body)
+        self.assertEqual(uploaded.status_code, 200, uploaded.text)
+        scope = {"session_id": f"tree_chat_server_{uploaded.json()['id']}_1", "user_id": 1, "tree_id": request["tree_id"],
+            "map_id": uploaded.json()["id"], "include_trajectory": True}
+        before = self.client.get("/api/v1/knowledge-tree/scopes", headers=self.headers, params=scope)
+        self.assertEqual(before.status_code, 200, before.text)
+        self.assertEqual(len(before.json()["scopes"]), 2)
+        self.assertEqual(before.json()["recent_questions"][0]["query"], request["query"])
+        with self.engine.begin() as connection:
+            connection.execute(text("ALTER TABLE knowledge_tree_sessions DROP INDEX idx_question_session_origin"))
+            connection.execute(text("ALTER TABLE knowledge_tree_sessions DROP COLUMN archive_map_request_id"))
+            connection.execute(text("ALTER TABLE knowledge_tree_sessions DROP COLUMN archive_session_id"))
+        ensure_schema_compatibility()
+        ensure_schema_compatibility()
+        after = self.client.get("/api/v1/knowledge-tree/scopes", headers=self.headers, params=scope)
+        self.assertEqual(after.status_code, 200, after.text)
+        self.assertEqual(after.json(), before.json())
+        self.assertTrue(any(index["column_names"] == ["user_id", "tree_id", "archive_map_request_id"]
+            for index in inspect(self.engine).get_indexes("knowledge_tree_sessions")))
+        self.assertEqual(self.client.get("/api/v1/knowledge-tree/scopes", headers=self.headers, params={**scope, "user_id": 2}).status_code, 403)
+
     def test_two_processes_do_not_generate_the_same_pdf_twice(self):
         from run.services.pdf_jobs import PdfJobStore
         import io
