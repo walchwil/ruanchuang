@@ -49,6 +49,33 @@ def dao_sql(method, filename="MeetingMinutesDao.kt"):
 
 
 class RoomMigrationSqlCheck(unittest.TestCase):
+    def test_card_large_body_projection_chunks_and_wrong_synced_flag_preserve_facts(self):
+        entity = next(e for e in schema(16)["entities"] if e["tableName"] == "knowledge_cards")
+        original = json.dumps({"key_concepts": "汉😀" * 400000}, ensure_ascii=False)
+        test_root = ROOT / "data/test"
+        test_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="room-card-body-", dir=test_root) as directory:
+            with closing(sqlite3.connect(Path(directory) / "check.db")) as db:
+                db.execute(entity["createSql"].replace("${TABLE_NAME}", "knowledge_cards"))
+                db.execute("INSERT INTO knowledge_cards (id,createdAt,rawJson,userId,serverSynced) VALUES ('large',1,?,7,1)", (original,))
+                for method in ("getAll", "getById", "observeAll", "observeForUser"):
+                    result = db.execute(dao_sql(method, "KnowledgeCardDao.kt"), {"id": "large", "userId": 7})
+                    columns = [column[0] for column in result.description]
+                    row = result.fetchone()
+                    self.assertEqual(row[columns.index("rawJson")], "")
+                    self.assertEqual(row[columns.index("serverSynced")], 0)
+                size = db.execute(dao_sql("bodyLength", "KnowledgeCardDao.kt"), {"id": "large"}).fetchone()[0]
+                chunks = [db.execute(dao_sql("bodyChunk", "KnowledgeCardDao.kt"), {"id": "large", "start": start, "size": 65536}).fetchone()[0]
+                    for start in range(1, size + 1, 65536)]
+                self.assertTrue(all(0 < len(chunk) <= 65536 for chunk in chunks))
+                self.assertEqual(b"".join(chunks).decode("utf-8"), original)
+                db.execute(dao_sql("pruneSyncedMetadata", "KnowledgeCardDao.kt"), {"userId": 7, "maxRecords": 0, "protectedIds": ""})
+                self.assertEqual(db.execute("SELECT rawJson FROM knowledge_cards WHERE id='large'").fetchone()[0], original)
+                db.execute("UPDATE knowledge_cards SET rawJson='small body'")
+                result = db.execute(dao_sql("getById", "KnowledgeCardDao.kt"), {"id": "large"})
+                columns = [column[0] for column in result.description]
+                self.assertEqual(result.fetchone()[columns.index("rawJson")], "small body")
+
     def test_elite_large_body_reads_are_chunked_and_pending_references_cannot_be_evicted(self):
         entity = next(e for e in schema(16)["entities"] if e["tableName"] == "elite_ideas")
         test_root = ROOT / "data/test"

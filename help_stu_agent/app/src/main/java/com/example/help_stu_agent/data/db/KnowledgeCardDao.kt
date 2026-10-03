@@ -12,13 +12,13 @@ interface KnowledgeCardDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: KnowledgeCardEntity)
 
-    @Query("SELECT * FROM knowledge_cards ORDER BY createdAt DESC")
+    @Query("SELECT id,createdAt,pdfDisplayName,pdfUri,category,colorHex,headerTitle,headerSubtitle,footerQuote,CASE WHEN length(CAST(rawJson AS BLOB)) <= 65536 THEN rawJson ELSE '' END AS rawJson,CASE WHEN rawJson != '' THEN 0 ELSE serverSynced END AS serverSynced,userId,serverRevision FROM knowledge_cards ORDER BY createdAt DESC")
     fun observeAll(): Flow<List<KnowledgeCardEntity>>
 
-    @Query("SELECT * FROM knowledge_cards WHERE userId = :userId OR userId IS NULL ORDER BY createdAt DESC")
+    @Query("SELECT id,createdAt,pdfDisplayName,pdfUri,category,colorHex,headerTitle,headerSubtitle,footerQuote,CASE WHEN length(CAST(rawJson AS BLOB)) <= 65536 THEN rawJson ELSE '' END AS rawJson,CASE WHEN rawJson != '' THEN 0 ELSE serverSynced END AS serverSynced,userId,serverRevision FROM knowledge_cards WHERE userId = :userId OR userId IS NULL ORDER BY createdAt DESC")
     fun observeForUser(userId: Int?): Flow<List<KnowledgeCardEntity>>
 
-    @Query("SELECT * FROM knowledge_cards ORDER BY createdAt DESC")
+    @Query("SELECT id,createdAt,pdfDisplayName,pdfUri,category,colorHex,headerTitle,headerSubtitle,footerQuote,CASE WHEN length(CAST(rawJson AS BLOB)) <= 65536 THEN rawJson ELSE '' END AS rawJson,CASE WHEN rawJson != '' THEN 0 ELSE serverSynced END AS serverSynced,userId,serverRevision FROM knowledge_cards ORDER BY createdAt DESC")
     suspend fun getAll(): List<KnowledgeCardEntity>
 
     // Only acknowledged, empty-body summaries can be recovered from the server.
@@ -31,8 +31,15 @@ interface KnowledgeCardDao {
     """)
     suspend fun pruneSyncedMetadata(userId: Int, maxRecords: Int, protectedIds: List<String>)
 
-    @Query("SELECT * FROM knowledge_cards WHERE id = :id LIMIT 1")
+    @Query("SELECT id,createdAt,pdfDisplayName,pdfUri,category,colorHex,headerTitle,headerSubtitle,footerQuote,CASE WHEN length(CAST(rawJson AS BLOB)) <= 65536 THEN rawJson ELSE '' END AS rawJson,CASE WHEN rawJson != '' THEN 0 ELSE serverSynced END AS serverSynced,userId,serverRevision FROM knowledge_cards WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): KnowledgeCardEntity?
+
+    // Large pending facts stay in SQLite until acknowledged; never place them in a CursorWindow row.
+    @Query("SELECT length(CAST(rawJson AS BLOB)) FROM knowledge_cards WHERE id = :id")
+    suspend fun bodyLength(id: String): Long?
+
+    @Query("SELECT substr(CAST(rawJson AS BLOB), :start, :size) FROM knowledge_cards WHERE id = :id")
+    suspend fun bodyChunk(id: String, start: Long, size: Int): ByteArray?
 
     @Query("DELETE FROM knowledge_cards WHERE id = :id")
     suspend fun deleteById(id: String)

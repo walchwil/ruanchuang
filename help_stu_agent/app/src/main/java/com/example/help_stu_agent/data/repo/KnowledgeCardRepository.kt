@@ -29,6 +29,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.io.IOException
+import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.time.Instant
@@ -66,7 +67,7 @@ class KnowledgeCardRepository internal constructor(
     suspend fun getCachedJson(id: String): String? = withStorageLock {
         val entity = dao.getById(id) ?: return@withStorageLock null
         if (entity.userId != null && entity.userId != currentUserId()) return@withStorageLock null
-        if (entity.rawJson.isNotBlank()) return@withStorageLock entity.rawJson
+        storedJson(entity)?.let { return@withStorageLock it }
         readCache(entity)
     }
 
@@ -76,7 +77,7 @@ class KnowledgeCardRepository internal constructor(
         var cached: KnowledgeCardEntity? = null
         if (entity != null) {
             if (entity.userId != null && entity.userId != currentUserId()) return@withStorageLock null
-            cached = if (entity.rawJson.isNotBlank()) entity else readCache(entity)?.let { entity.copy(rawJson = it) }
+            cached = (storedJson(entity) ?: readCache(entity))?.let { entity.copy(rawJson = it) }
             if (!entity.serverSynced && cached != null) return@withStorageLock cached
             if (entity.userId == null) return@withStorageLock cached ?: entity
         }
@@ -163,20 +164,23 @@ class KnowledgeCardRepository internal constructor(
     private suspend fun compactLegacyPayloadsUnlocked() {
         val userId = currentUserId() ?: return
         dao.getAll().forEach { original ->
-            var entity = original
-            if (entity.serverSynced) return@forEach
-            // Even unowned legacy cache-only cards need a durable copy before Android reclaims cacheDir.
-            val json = entity.rawJson.ifBlank {
-                val file = cacheFile(entity.id)
-                if (file.exists()) file.readText(Charsets.UTF_8) else ""
-            }
-            if (json.isBlank()) return@forEach
-            if (entity.rawJson.isBlank()) {
-                entity = entity.copy(rawJson = json)
-                dao.upsert(entity)
-            }
-            if (entity.userId != userId) return@forEach
-            uploadAndCompact(entity.copy(rawJson = json), userId, prune = false)
+            try {
+                var entity = original
+                if (entity.serverSynced) return@forEach
+                // Even unowned legacy cache-only cards need a durable copy before Android reclaims cacheDir.
+                val json = storedJson(entity).orEmpty().ifBlank {
+                    val file = cacheFile(entity.id)
+                    if (file.exists()) file.readText(Charsets.UTF_8) else ""
+                }
+                if (json.isBlank()) return@forEach
+                if (entity.rawJson.isBlank()) {
+                    entity = entity.copy(rawJson = json)
+                    dao.upsert(entity)
+                }
+                if (entity.userId != userId) return@forEach
+                uploadAndCompact(entity.copy(rawJson = json), userId, prune = false)
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { /* This original remains; one damaged card must not block other uploads. */ }
         }
         pruneCache()
     }
@@ -278,6 +282,7 @@ class KnowledgeCardRepository internal constructor(
         val existing = dao.getById(item.id)
         if (existing != null && existing.userId != userId) throw IOException("Card identity ownership conflict")
         if (existing?.rawJson?.isNotBlank() == true) return existing
+        if (existing != null && (dao.bodyLength(existing.id) ?: 0) > 0) return existing
         if (existing != null && !existing.serverSynced && cacheFile(item.id).exists()) {
             val pending = existing.copy(rawJson = cacheFile(item.id).readText(Charsets.UTF_8))
             dao.upsert(pending)
@@ -310,9 +315,10 @@ class KnowledgeCardRepository internal constructor(
         val previous = dao.getById(task.cardId)
         if (previous != null) {
             require(previous.userId == task.userId)
-            if (!previous.serverSynced && previous.rawJson.isNotBlank() &&
-                Gson().fromJson(previous.rawJson, JsonObject::class.java) != Gson().fromJson(task.originalJson, JsonObject::class.java) &&
-                Gson().fromJson(previous.rawJson, JsonObject::class.java) != card.raw_json) {
+            val previousJson = if (!previous.serverSynced) storedJson(previous) else null
+            if (!previousJson.isNullOrBlank() &&
+                Gson().fromJson(previousJson, JsonObject::class.java) != Gson().fromJson(task.originalJson, JsonObject::class.java) &&
+                Gson().fromJson(previousJson, JsonObject::class.java) != card.raw_json) {
                 throw IOException("Newer local card edit retained")
             }
         }
@@ -364,6 +370,9 @@ class KnowledgeCardRepository internal constructor(
         if (receipt.id != entity.id || receipt.user_id != userId) throw IOException("Invalid card upload acknowledgement")
         if (creation && receipt.request_version != 1) throw IOException("Server has not acknowledged card creation protocol")
         val acknowledgedJson = receipt.raw_json?.toString() ?: throw IOException("Card acknowledgement has no body")
+        if (!creation && receipt.raw_json != Gson().fromJson(entity.rawJson, JsonObject::class.java)) {
+            throw IOException("Card edit was not fully acknowledged; original retained")
+        }
         val acknowledged = receipt.toEntity()
         runCatching { writeCache(entity.id, acknowledgedJson) }
         dao.upsert(acknowledged)
@@ -379,6 +388,23 @@ class KnowledgeCardRepository internal constructor(
     )
 
     private fun requireSafeId(id: String) = require(id.matches(Regex("[A-Za-z0-9_-]{1,64}")))
+
+    private suspend fun storedJson(entity: KnowledgeCardEntity): String? {
+        if (entity.rawJson.isNotBlank()) return entity.rawJson
+        val length = dao.bodyLength(entity.id) ?: return null
+        if (length == 0L) return null
+        require(length in 1..Int.MAX_VALUE.toLong()) { "Knowledge card body is too large to render; retained in SQLite" }
+        val output = ByteArrayOutputStream()
+        var position = 1L
+        while (position <= length) {
+            val chunk = dao.bodyChunk(entity.id, position, 64 * 1024) ?: throw IOException("Knowledge card body disappeared")
+            if (chunk.isEmpty() || position - 1 + chunk.size > length) throw IOException("Knowledge card body changed during read")
+            output.write(chunk)
+            position += chunk.size
+        }
+        if (output.size().toLong() != length || dao.bodyLength(entity.id) != length) throw IOException("Incomplete knowledge card body; original retained")
+        return output.toString(Charsets.UTF_8.name())
+    }
 
     private fun cacheFile(id: String): File {
         requireSafeId(id)
@@ -413,7 +439,7 @@ class KnowledgeCardRepository internal constructor(
     private suspend fun pruneCache(maxFiles: Int = 20) {
         // These temporary files are written only after server acknowledgement and can always be restored.
         cacheDir.listFiles { file -> file.isFile && file.extension == "pending" }?.forEach { it.delete() }
-        val pendingPaths = dao.getAll().filter { !it.serverSynced && it.rawJson.isBlank() }
+        val pendingPaths = dao.getAll().filter { !it.serverSynced && it.rawJson.isBlank() && (dao.bodyLength(it.id) ?: 0) == 0L }
             .map { cacheFile(it.id).absolutePath }.toSet()
         pruneRecoverableJsonCache(cacheDir, maxFiles, 20L * 1024 * 1024, pendingPaths)
     }

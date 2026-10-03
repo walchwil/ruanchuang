@@ -16,6 +16,10 @@ import com.example.help_stu_agent.data.db.KnowledgeCardEntity
 import com.example.help_stu_agent.data.net.LearningApi
 import com.example.help_stu_agent.data.repo.CardReflectionStorage
 import com.example.help_stu_agent.data.repo.EliteIdeaRepository
+import com.example.help_stu_agent.data.repo.KnowledgeCardRepository
+import com.example.help_stu_agent.data.net.KnowledgeCardSnapshot
+import com.google.gson.Gson
+import com.google.gson.JsonObject
 import com.example.help_stu_agent.data.sync.CardReflectionQueue
 import com.example.help_stu_agent.data.sync.CardReflectionWorker
 import com.example.help_stu_agent.data.sync.RoomMaintenanceWorker
@@ -104,6 +108,41 @@ class StorageRuntimeTest {
             assertNotNull(dao.getById("synced-1"))
             assertNull(dao.getById("synced-2"))
         } finally { db.close(); context.deleteDatabase(name) }
+    }
+
+    @Test fun largePendingKnowledgeCardSurvivesOfflineReopenAndConfirmedCacheEviction() = runBlocking {
+        val name = "runtime-card-${UUID.randomUUID()}.db"
+        val root = File(context.cacheDir, "runtime-card-${UUID.randomUUID()}").also { it.mkdirs() }
+        val original = """{"key_concepts":"${"课🙂".repeat(450_000)}"}"""
+        var offline = true
+        var remote: KnowledgeCardSnapshot? = null
+        val api = Proxy.newProxyInstance(LearningApi::class.java.classLoader, arrayOf(LearningApi::class.java)) { _, method, args ->
+            if (offline) throw java.io.IOException("offline native test")
+            when (method.name) {
+                "createKnowledgeCard" -> (args!![0] as KnowledgeCardSnapshot).copy(request_version = 1, server_revision = "native-confirmed").also { remote = it }
+                "getKnowledgeCard" -> requireNotNull(remote)
+                "getKnowledgeCardDates" -> emptyList<String>()
+                else -> throw AssertionError("Unexpected card API: ${method.name}")
+            }
+        } as LearningApi
+        var db = AppDatabase.build(context, name)
+        fun repository() = KnowledgeCardRepository(db.knowledgeCardDao(), root, api, currentUserId = { 1 })
+        try {
+            db.knowledgeCardDao().upsert(KnowledgeCardEntity("large-card", 1, null, null, null, null, null, null, null, original, false, 1))
+            assertEquals(1, db.knowledgeCardDao().getAll().size)
+            assertTrue("Offline large card changed", original == repository().getById("large-card")!!.rawJson)
+            repository().compactLegacyPayloads()
+            assertNull(remote)
+            db.close()
+            db = AppDatabase.build(context, name)
+            assertTrue("Large card lost on reopen", original == repository().getById("large-card")!!.rawJson)
+            offline = false
+            repository().compactLegacyPayloads()
+            assertEquals(Gson().fromJson(original, JsonObject::class.java), remote!!.raw_json)
+            assertTrue(db.knowledgeCardDao().getById("large-card")!!.serverSynced)
+            root.listFiles()?.forEach { it.delete() }
+            assertTrue("Confirmed card cannot restore after eviction", original == repository().getById("large-card")!!.rawJson)
+        } finally { db.close(); context.deleteDatabase(name); root.deleteRecursively() }
     }
 
     @Test fun largeLegacyEliteBodyCrossesNativeCursorWindowInChunksAndSurvivesReopen() = runBlocking {

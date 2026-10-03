@@ -26,12 +26,23 @@ class KnowledgeCardRepositoryTest {
     private var legacyServer = false
     private var holdDetailResponse = false
     private var detailContinuation: Continuation<KnowledgeCardSnapshot>? = null
+    private var failChunksFor: String? = null
+    private var truncateEditsFor: String? = null
+
+    private fun projected(entity: KnowledgeCardEntity): KnowledgeCardEntity =
+        if (entity.rawJson.toByteArray(Charsets.UTF_8).size > 65536) entity.copy(rawJson = "", serverSynced = false) else entity
 
     private val dao = proxy(KnowledgeCardDao::class.java) { name, args ->
         when (name) {
             "upsert" -> { val e = args[0] as KnowledgeCardEntity; local[e.id] = e; Unit }
-            "getById" -> local[args[0] as String]
-            "getAll" -> local.values.toList()
+            "getById" -> local[args[0] as String]?.let(::projected)
+            "getAll" -> local.values.map(::projected)
+            "bodyLength" -> local[args[0] as String]?.rawJson?.toByteArray(Charsets.UTF_8)?.size?.toLong()
+            "bodyChunk" -> local[args[0] as String]?.rawJson?.toByteArray(Charsets.UTF_8)?.let { bytes ->
+                if (args[0] == failChunksFor) throw IOException("damaged chunk")
+                val start = (args[1] as Long).toInt() - 1
+                bytes.copyOfRange(start, minOf(bytes.size, start + args[2] as Int))
+            }
             "pruneSyncedMetadata" -> {
                 val owner = args[0] as Int
                 val limit = args[1] as Int
@@ -54,7 +65,9 @@ class KnowledgeCardRepositoryTest {
             }
             "upsertKnowledgeCard" -> (args[0] as KnowledgeCardSnapshot).let { request ->
                 request.copy(created_at = remote[request.id]?.created_at ?: request.created_at,
-                    server_revision = java.util.UUID.randomUUID().toString()).also { remote[it.id] = it }
+                    server_revision = java.util.UUID.randomUUID().toString()).also { remote[it.id] = it }.let {
+                        if (request.id == truncateEditsFor) it.copy(raw_json = com.google.gson.JsonObject().apply { addProperty("key_concepts", "truncated") }) else it
+                    }
             }
             "getKnowledgeCard" -> if (holdDetailResponse) {
                 @Suppress("UNCHECKED_CAST")
@@ -373,6 +386,68 @@ class KnowledgeCardRepositoryTest {
         try { repository.acceptReflection(result, task); fail("newer local edit overwritten") } catch (_: IOException) { }
         assertTrue(local.getValue(id).rawJson.contains("new unique local edit"))
         assertFalse(local.getValue(id).serverSynced)
+    }
+
+    @Test fun largePendingBodyReadsLosslesslyWithoutCacheAndRespectsOwnerBeforeUpload() = runBlocking {
+        var owner = 7
+        val original = """{"key_concepts":"${"课🙂".repeat(350_000)}"}"""
+        local["large-pending"] = KnowledgeCardEntity("large-pending", 1, null, null, null, null, null, null, null, original, false, 7)
+        val cache = temporaryFolder.newFolder()
+        fun repository() = KnowledgeCardRepository(dao, cache, api, storageDispatcher = kotlinx.coroutines.Dispatchers.Unconfined) { owner }
+        offline = true
+        assertTrue(original == repository().getCachedJson("large-pending"))
+        assertTrue(original == repository().getById("large-pending")!!.rawJson)
+        owner = 8
+        assertNull(repository().getCachedJson("large-pending"))
+        assertNull(repository().getById("large-pending"))
+        repository().compactLegacyPayloads()
+        assertTrue(original == local.getValue("large-pending").rawJson)
+        assertFalse(remote.containsKey("large-pending"))
+        owner = 7
+        offline = false
+        repository().compactLegacyPayloads()
+        assertTrue(local.getValue("large-pending").serverSynced)
+        assertEquals("", local.getValue("large-pending").rawJson)
+        cache.listFiles()?.forEach { it.delete() }
+        assertTrue(original == repository().getById("large-pending")!!.rawJson)
+    }
+
+    @Test fun unreadableLargeBodyCannotBlockAnotherCardOrBeReplacedByItsStaleCache() = runBlocking {
+        val original = """{"key_concepts":"${"large".repeat(25_000)}"}"""
+        local["damaged"] = KnowledgeCardEntity("damaged", 1, null, null, null, null, null, null, null, original, false, 7)
+        local["healthy"] = KnowledgeCardEntity("healthy", 1, null, null, null, null, null, null, null, """{"key_concepts":"healthy"}""", false, 7)
+        val cache = temporaryFolder.newFolder()
+        File(cache, "damaged.json").writeText("""{"key_concepts":"stale cache"}""")
+        failChunksFor = "damaged"
+        val repository = KnowledgeCardRepository(dao, cache, api, storageDispatcher = kotlinx.coroutines.Dispatchers.Unconfined) { 7 }
+        repository.compactLegacyPayloads()
+        assertTrue(original == local.getValue("damaged").rawJson)
+        assertFalse(remote.containsKey("damaged"))
+        assertTrue(local.getValue("healthy").serverSynced)
+        failChunksFor = null
+        repository.compactLegacyPayloads()
+        assertTrue(remote.getValue("damaged").raw_json!!.toString() == original)
+    }
+
+    @Test fun largeUnconfirmedEditRejectsPartialReceiptAndLateReflectionWithoutLosingOriginal() = runBlocking {
+        val repository = KnowledgeCardRepository(dao, temporaryFolder.newFolder(), api, storageDispatcher = kotlinx.coroutines.Dispatchers.Unconfined) { 7 }
+        val id = repository.saveNewCard("""{"key_concepts":"original"}""", clientRequestId = "edited-large")
+        val task = CardReflectionStorage(temporaryFolder.newFolder()).reserve(7, id, """{"key_concepts":"original"}""", "confusion", "2026-10-01")
+        val oldReply = remote.getValue(id)
+        val edit = """{"key_concepts":"${"新课🙂".repeat(20_000)}"}"""
+        offline = true
+        repository.updateCardJson(id, edit)
+        try { repository.acceptReflection(oldReply, task); fail("large local edit overwritten") } catch (_: IOException) { }
+        assertTrue(edit == local.getValue(id).rawJson)
+        offline = false
+        truncateEditsFor = id
+        repository.compactLegacyPayloads()
+        assertFalse(local.getValue(id).serverSynced)
+        assertTrue(edit == local.getValue(id).rawJson)
+        truncateEditsFor = null
+        repository.compactLegacyPayloads()
+        assertTrue(local.getValue(id).serverSynced)
+        assertTrue(edit == repository.getById(id)!!.rawJson)
     }
 
     @Suppress("UNCHECKED_CAST")

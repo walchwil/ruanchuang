@@ -24,7 +24,7 @@ try {
     $result = & $adb -s $Serial shell am instrument -w -r -e class com.example.help_stu_agent.StorageRuntimeTest com.example.help_stu_agent.test/androidx.test.runner.AndroidJUnitRunner
     $result | Tee-Object -FilePath (Join-Path $env:TEMP 'android-storage-instrumentation.log')
     # adb can exit 0 when instrumentation fails; inspect the actual runner verdict.
-    if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch '(?m)^OK \(5 tests\)\r?$') {
+    if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch '(?m)^OK \(6 tests\)\r?$') {
         throw 'Native Android storage verification failed; inspect the saved instrumentation log'
     }
 } finally { Pop-Location }

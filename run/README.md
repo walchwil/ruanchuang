@@ -410,8 +410,8 @@ legacy card/brief relationships need reviewed migration, not title/date matching
 
 ## Native Android storage verification
 
-`test/verify_android_storage.ps1` builds cached debug/test APKs, runs 117 JVM
-checks, installs them on the selected test device, and runs five real Android
+`test/verify_android_storage.ps1` builds cached debug/test APKs, runs 120 JVM
+checks, installs them on the selected test device, and runs six real Android
 storage checks. It inspects the instrumentation verdict because adb can return
 exit 0 even for test failures. Supply `-Serial` to select a disposable test device.
 This changes the test app's database state and should run on an emulator/test
