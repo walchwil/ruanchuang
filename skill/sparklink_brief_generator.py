@@ -82,11 +82,6 @@ def _load_screenshot_info(path: str) -> dict:
 def _load_all_briefs_by_date(*, target_date: str, daily_briefs_dir: str, user_id: int) -> tuple[list[dict], list[str]]:
     pattern = os.path.join(daily_briefs_dir, f"brief_{target_date}_user*.json")
     paths = [p for p in glob.glob(pattern) if os.path.isfile(p)]
-    if not paths:
-        raise FileNotFoundError(
-            f"未在 {daily_briefs_dir} 找到日期为 {target_date} 的简报文件（brief_{target_date}_user*.json）。"
-        )
-
     paths.sort(key=os.path.getmtime, reverse=True)
     briefs: list[dict] = []
     owned_paths: list[str] = []
@@ -98,8 +93,61 @@ def _load_all_briefs_by_date(*, target_date: str, daily_briefs_dir: str, user_id
                 owned_paths.append(p)
         except Exception:
             continue
+    if os.getenv("LEARNING_DB_DISABLE") != "1":
+        remote = _owned_remote_briefs(target_date, user_id)
+        ids = {item["daily_brief_id"] for item in remote}
+        requests = {item["client_request_id"] for item in remote if item["client_request_id"] is not None}
+        request_rows = {item["client_request_id"]: item["daily_brief_id"] for item in remote if item["client_request_id"] is not None}
+        retained, retained_paths = [], []
+        for brief, path in zip(briefs, owned_paths):
+            identity = brief.get("_pdf_request_id")
+            daily_id = brief.get("daily_brief_id")
+            if identity in requests and daily_id is not None and request_rows[identity] != daily_id:
+                raise ValueError("Local classroom receipt identities disagree; original retained")
+            if identity in requests or daily_id in ids:
+                continue  # Proven duplicate: SQL (including newer reflections) is authoritative.
+            if daily_id is not None:
+                # A previously acknowledged file cannot replace a missing/deleted remote row.
+                raise ValueError("Acknowledged classroom brief is missing from its archive day; original retained")
+            retained.append(brief)
+            retained_paths.append(path)
+        briefs = [item["brief"] for item in remote] + retained
+        owned_paths = [f"daily-brief:{item['daily_brief_id']}" for item in remote] + retained_paths
     if not briefs: raise FileNotFoundError(f"日期 {target_date} 没有当前账号的简报")
     return briefs, owned_paths
+
+
+def _owned_remote_briefs(target_date, user_id):
+    base = api_base_url()
+    found = []
+    params = {"user_id": user_id, "target_date": target_date, "limit": 100, "after_id": 0}
+    with requests_session_for_url(base) as session:
+        while True:
+            response = session.get(f"{base}/daily-briefs/learning-inputs", params=params, timeout=10)
+            response.raise_for_status()
+            page = response.json()
+            if not isinstance(page, list) or len(page) > 100:
+                raise ValueError("Invalid classroom input page; originals retained")
+            cursor = params["after_id"]
+            for item in page:
+                if not isinstance(item, dict) or item.get("version") != 1 or item.get("user_id") != user_id or \
+                    type(item.get("daily_brief_id")) is not int or item["daily_brief_id"] <= cursor or \
+                    not isinstance(item.get("brief"), dict) or item["brief"].get("user_id") != user_id or \
+                    item["brief"].get("target_date") != target_date:
+                    raise ValueError("Classroom input identity or cursor differs; originals retained")
+                identity = item.get("client_request_id")
+                if identity is not None and (not isinstance(identity, str) or not identity):
+                    raise ValueError("Invalid classroom request identity")
+                if item.get("card_id") is not None and item["card_id"] != f"{identity}_card":
+                    raise ValueError("Classroom card identity differs")
+                concepts = item["brief"].get("key_concepts")
+                if not isinstance(concepts, str) or not concepts.strip():
+                    raise ValueError("Classroom brief body is unavailable; originals retained")
+                found.append(item)
+                cursor = item["daily_brief_id"]
+            if len(page) < 100: break
+            params["after_id"] = cursor
+    return found
 
 
 def _owned_remote_screenshots(target_date, user_id, existing_ids):
@@ -139,8 +187,14 @@ def _brief_minimal_view(brief: dict) -> dict:
         "target_date": brief.get("target_date"),
         "posterior_insight": brief.get("posterior_insight", ""),
         "key_concepts": brief.get("key_concepts", ""),
-        "source_handouts": brief.get("source_handouts", []),
+        "source_handouts": _brief_sources(brief),
     }
+
+
+def _brief_sources(brief):
+    value = brief.get("source_handouts") or []
+    if isinstance(value, str): value = value.split("、")  # Existing SQL converter's list separator.
+    return [title for title in value if isinstance(title, str) and title] if isinstance(value, list) else []
 
 
 def _build_prompt_payload(
@@ -321,7 +375,7 @@ def process_sparklink_brief(
     source_handouts: list[str] = []
     for b in in_class_briefs:
         if isinstance(b, dict):
-            source_handouts.extend(b.get("source_handouts", []) or [])
+            source_handouts.extend(_brief_sources(b))
 
     dedup_source_handouts = list(dict.fromkeys([x for x in source_handouts if x]))
 

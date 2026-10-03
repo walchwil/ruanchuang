@@ -392,3 +392,18 @@ endpoint, then the gateway (`health.cardReflectionVersion=1`), then Android.
 The phone persists input before HTTP and checks capability/receipt before
 retiring its pending task. Native Android and production rollout need acceptance.
 
+## SparkyLink classroom inputs (2026-10-04)
+
+Deploy Learning_DB `GET /api/v1/daily-briefs/learning-inputs` and its additive
+indexes before deploying the generator. The endpoint uses account, stored
+archive day and a bounded integer-ID cursor. A PDF request receipt proves the
+stable card linkage; its current SQL card contents replace stale daily-body
+exports while retaining source metadata and the original archive day. Legacy
+naive timestamps retain their stored day; this does not infer their timezone.
+
+The generator reads all pages, verifies account/day/identity/cursor, replaces
+only provable local duplicates, and preserves unconfirmed owned files. Missing
+acknowledged rows, corrupt/foreign/missing linked cards and remote outages stop
+generation rather than silently using a partial input set. `LEARNING_DB_DISABLE=1`
+retains the explicitly disabled local mode. Unknown old records and unproven
+legacy card/brief relationships need reviewed migration, not title/date matching.

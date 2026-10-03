@@ -81,6 +81,7 @@ class SourceDocumentRequest(Base):
 # 每日简报表
 class DailyBrief(Base):
     __tablename__ = "daily_briefs"
+    __table_args__ = (Index("idx_daily_briefs_user_created_id", "user_id", "created_at", "id"),)
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("user_information.id"))
@@ -102,6 +103,7 @@ class DailyBrief(Base):
 
 class DailyBriefRequest(Base):
     __tablename__ = "daily_brief_requests"
+    __table_args__ = (Index("idx_daily_brief_requests_user_brief", "user_id", "daily_brief_id"),)
     user_id = Column(Integer, ForeignKey("user_information.id"), primary_key=True)
     client_request_id = Column(String(64).with_variant(VARCHAR(64, charset="ascii", collation="ascii_bin"), "mysql"), primary_key=True)
     daily_brief_id = Column(Integer, ForeignKey("daily_briefs.id"), nullable=True)
@@ -532,6 +534,12 @@ def ensure_schema_compatibility() -> None:
     index_migrations = {
         "knowledge_tree_questions": ("idx_knowledge_tree_questions_tree_id", "tree_id"),
     }
+    for table_name, index_name, columns in (
+        ("daily_briefs", "idx_daily_briefs_user_created_id", ["user_id", "created_at", "id"]),
+        ("daily_brief_requests", "idx_daily_brief_requests_user_brief", ["user_id", "daily_brief_id"]),
+    ):
+        if not any((index.get("column_names") or [])[:len(columns)] == columns for index in inspector.get_indexes(table_name)):
+            statements.append(f"CREATE INDEX {index_name} ON {table_name} ({', '.join(columns)})")
     for table_name, (index_name, column_name) in index_migrations.items():
         has_column_index = any(
             column_name in (index.get("column_names") or [])

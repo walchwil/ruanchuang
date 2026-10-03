@@ -63,6 +63,9 @@ class MySQLCheck(unittest.TestCase):
         inspector = inspect(self.engine)
         for table, column in (("daily_briefs", "created_at"), ("user_screenshots", "upload_date")):
             self.assertTrue(any(index["column_names"][:1] == [column] for index in inspector.get_indexes(table)))
+        for table, columns in (("daily_briefs", ["user_id", "created_at", "id"]),
+            ("daily_brief_requests", ["user_id", "daily_brief_id"])):
+            self.assertTrue(any(index["column_names"][:len(columns)] == columns for index in inspector.get_indexes(table)))
         created = next(column for column in inspector.get_columns("knowledge_tree_questions") if column["name"] == "created_at")
         self.assertEqual(created["type"].fsp, 6)
 
@@ -174,6 +177,23 @@ store.run(sys.argv[3],generate)
         finally:
             with pymysql.connect(**{k: v for k, v in config.items() if k != "database"}, autocommit=True) as admin:
                 with admin.cursor() as cursor: cursor.execute(f"DROP DATABASE {recovered_name}")
+
+    def test_classroom_inputs_use_latest_proven_card_and_archive_day(self):
+        daily = {"user_id": 1, "client_request_id": "mysql-classroom", "created_at": "2026-10-01T23:59:59Z",
+            "posterior_insight": "old", "key_concepts": "old class text", "source_handouts": "lesson", "origin": "PDF"}
+        first = self.client.post("/api/v1/daily-briefs", headers=self.headers, json=daily)
+        self.assertEqual(first.status_code, 200, first.text)
+        body = {"id": "mysql-classroom_card", "user_id": 1, "created_at": daily["created_at"],
+            "raw_json": {"data": {"key_concepts": "latest class reflection", "target_date": "2030-01-01"}}}
+        self.assertEqual(self.client.post("/api/v1/knowledge-cards", headers=self.headers, json=body).status_code, 200)
+        response = self.client.get("/api/v1/daily-briefs/learning-inputs", headers=self.headers,
+            params={"user_id": 1, "target_date": "2026-10-01"})
+        self.assertEqual(response.status_code, 200, response.text)
+        item = next(item for item in response.json() if item["daily_brief_id"] == first.json()["id"])
+        self.assertEqual(item["brief"]["key_concepts"], "latest class reflection")
+        self.assertEqual(item["brief"]["target_date"], "2026-10-01")
+        self.assertEqual(self.client.get("/api/v1/daily-briefs/learning-inputs", headers=self.headers,
+            params={"user_id": 2, "target_date": "2026-10-01"}).status_code, 403)
 
     def test_reflection_receipt_compare_and_set_retry_and_later_edit(self):
         from run.services.card_reflections import digest
