@@ -23,15 +23,16 @@ from run.services.elite_history import owned_filename
 from run.services.elite_ideas_persistence import _atomic_write_json
 from run.services.elite_generation import EliteGenerationCheckpoint, pending_elite_generations, resume_elite_generation
 from run.services.sparky_history import _generation_lock, _archive_lock
+from run.services.screenshot_service import atomic_write_bytes
 from skill.briefing_storage import atomic_write_text
 
 
 def generator_namespace(directory, extract):
     names = {"process_handout_to_elite_ideas", "_process_handout_to_elite_ideas",
-             "_resolve_handout_path", "_base_name_from_handout_path", "_handout_to_text"}
+             "_resolve_handout_path", "_base_name_from_handout_path", "_handout_to_text", "_is_valid_elite_image"}
     source = ast.parse((ROOT / "skill/elite_ideas_extractor.py").read_text(encoding="utf-8"))
     namespace = dict(os=os, time=time, json=json, Path=Path, HANDOUT_DIR=str(directory),
-        PROJECT_ROOT=str(directory), ELITE_IDEAS_OUTPUT_DIR=str(directory),
+        PROJECT_ROOT=str(directory), ELITE_IDEAS_OUTPUT_DIR=str(directory), ELITE_IDEAS_IMAGE_DIR=str(directory),
         _generation_lock=_generation_lock, _archive_lock=_archive_lock, EliteGenerationCheckpoint=EliteGenerationCheckpoint,
         owned_filename=owned_filename,
         _atomic_write_json=_atomic_write_json, atomic_write_text=atomic_write_text,
@@ -315,12 +316,13 @@ class EliteConcurrencyCheck(unittest.TestCase):
         def image(**kwargs):
             calls.append(kwargs)
             return stream.getvalue(), "image/png"
-        namespace = dict(os=os, hashlib=hashlib, PROJECT_ROOT=str(self.directory), ELITE_IDEAS_IMAGE_DIR=str(self.directory),
+        namespace = dict(os=os, hashlib=hashlib, Path=Path, atomic_write_bytes=atomic_write_bytes,
+            PROJECT_ROOT=str(self.directory), ELITE_IDEAS_IMAGE_DIR=str(self.directory),
             _should_generate_elite_ideas_images=lambda: True, _parse_target_size=lambda *args, **kwargs: (2, 2),
             _safe_image_basename=lambda name: name, _generate_elite_idea_image=image,
             _resize_cover_center_png=lambda body, **kwargs: body, _mime_to_ext=lambda mime: ".png")
         source = ast.parse((ROOT / "skill/elite_ideas_extractor.py").read_text(encoding="utf-8"))
-        exec(compile(ast.Module(body=[node for node in source.body if getattr(node, "name", None) == "_maybe_generate_images_for_cards"],
+        exec(compile(ast.Module(body=[node for node in source.body if getattr(node, "name", None) in {"_maybe_generate_images_for_cards", "_is_valid_elite_image"}],
             type_ignores=[]), str(ROOT / "skill/elite_ideas_extractor.py"), "exec"), namespace)
         cards = [{"meta_idea_name": "original idea", "image_path": "missing.png"}]
         generate = namespace["_maybe_generate_images_for_cards"]

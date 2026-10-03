@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import time
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,12 +17,24 @@ from run.services.elite_ideas_persistence import _atomic_write_json
 
 
 def atomic_write_bytes(path: Path, body: bytes):
-    temporary = path.with_name(path.name + ".pending")
-    with temporary.open("wb") as stream:
-        stream.write(body)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    handle, temporary = tempfile.mkstemp(prefix=".tmp_", suffix=".pending", dir=path.parent)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(3):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                # Windows can briefly deny a destination while another atomic replacement completes.
+                if os.name != "nt" or attempt == 2:
+                    raise
+                time.sleep(.01)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def process_screenshot(

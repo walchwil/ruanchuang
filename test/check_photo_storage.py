@@ -201,9 +201,15 @@ class PhotoStorageCheck(unittest.TestCase):
         for name, owner in (("one", 1), ("two", 2), ("unknown", None)):
             (analysis_dir / f"{name}_full_info.json").write_text(json.dumps({"user_id": owner, "screenshot_datetime": "2026-09-01 01:00:00", "data": name}), encoding="utf-8")
             (briefs_dir / f"brief_2026-09-02_user{name}.json").write_text(json.dumps({"user_id": owner, "key_concepts": name}), encoding="utf-8")
+        backend = self.backend
+        class Session:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def get(self, url, params, timeout): return backend.get("/api/v1" + url.split("/api/v1")[-1], params=params)
         paths = spark._resolve_screenshot_files_for_date(target_date="2026-09-01", analysis_dir=str(analysis_dir), user_id=1)
         self.assertEqual([Path(p).name for p in paths], ["one_full_info.json"])
-        briefs, _ = spark._load_all_briefs_by_date(target_date="2026-09-02", daily_briefs_dir=str(briefs_dir), user_id=1)
+        with patch("skill.sparklink_brief_generator.requests_session_for_url", return_value=Session()):
+            briefs, _ = spark._load_all_briefs_by_date(target_date="2026-09-02", daily_briefs_dir=str(briefs_dir), user_id=1)
         self.assertEqual([b["key_concepts"] for b in briefs], ["one"])
         cached = briefs_dir / "sparklink_brief_2026-09-01_2026-09-02_user1.json"
         cached.write_text(json.dumps({key: "old mixed result" for key in spark.EXPECTED_BRIEF_KEYS}), encoding="utf-8")
@@ -214,11 +220,6 @@ class PhotoStorageCheck(unittest.TestCase):
             self.assertTrue(Path(str(cached) + ".scope").exists())
             self.assertEqual(spark.process_sparklink_brief(date_a="2026-09-01", date_b="2026-09-02", user_id=1, use_mock=True,
                 analysis_dir=str(analysis_dir), daily_briefs_dir=str(briefs_dir))["stage"], "cache_hit")
-        backend = self.backend
-        class Session:
-            def __enter__(self): return self
-            def __exit__(self, *args): pass
-            def get(self, url, params, timeout): return backend.get("/api/v1" + url.split("/api/v1")[-1], params=params)
         with patch("skill.sparklink_brief_generator.requests_session_for_url", return_value=Session()):
             recovered, _ = spark._owned_remote_screenshots("2026-09-01", 1, set())
         self.assertTrue(recovered)

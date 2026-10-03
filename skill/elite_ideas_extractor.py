@@ -20,6 +20,7 @@ from run.services.sparky_history import _generation_lock, _archive_lock
 from run.services.elite_ideas_persistence import _atomic_write_json
 from run.services.elite_generation import EliteGenerationCheckpoint
 from run.services.elite_history import owned_filename
+from run.services.screenshot_service import atomic_write_bytes
 from .briefing_storage import atomic_write_text
 from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR
 
@@ -414,7 +415,23 @@ def _generate_elite_idea_image(*, prompt: str, model: str) -> tuple[bytes, str]:
     return img_bytes, mime
 
 
-def _maybe_generate_images_for_cards(*, base_name: str, cards: list[dict]) -> None:
+def _is_valid_elite_image(path) -> bool:
+    try:
+        root = os.path.realpath(ELITE_IDEAS_IMAGE_DIR)
+        candidate = os.path.realpath(path)
+        if os.path.commonpath([root, candidate]) != root or not os.path.isfile(candidate):
+            return False
+        from PIL import Image
+        with Image.open(candidate) as image:
+            image.verify()
+        with Image.open(candidate) as image:
+            image.load()
+        return True
+    except Exception:
+        return False
+
+
+def _maybe_generate_images_for_cards(*, base_name: str, cards: list[dict], commit_result=None) -> None:
     """为每条 elite_idea_card 生成一张图，并将相对路径写回 card['image_path']。
 
     - 使用 meta_idea_name 作为主要依据
@@ -442,7 +459,7 @@ def _maybe_generate_images_for_cards(*, base_name: str, cards: list[dict]) -> No
 
         # 已有图片且文件存在则不重复生成
         existing = str(card.get("image_path", "") or "").strip()
-        if existing and os.path.isfile(os.path.join(PROJECT_ROOT, existing.replace("/", os.sep))):
+        if existing and _is_valid_elite_image(os.path.join(PROJECT_ROOT, existing.replace("/", os.sep))):
             continue
 
         meta_idea_name = str(card.get("meta_idea_name", "") or "").strip()
@@ -465,8 +482,7 @@ def _maybe_generate_images_for_cards(*, base_name: str, cards: list[dict]) -> No
             ext = _mime_to_ext(mime)
             filename = f"{base_stub}_card{idx+1}_{h}{ext}"
             abs_path = os.path.join(ELITE_IDEAS_IMAGE_DIR, filename)
-            with open(abs_path, "wb") as f:
-                f.write(img_bytes)
+            atomic_write_bytes(Path(abs_path), img_bytes)
 
             # 写回相对路径（从项目根目录起）
             rel_path = os.path.relpath(abs_path, PROJECT_ROOT)
@@ -474,9 +490,11 @@ def _maybe_generate_images_for_cards(*, base_name: str, cards: list[dict]) -> No
         except Exception:
             # 文生图失败不阻断主流程
             continue
+        if commit_result is not None:
+            commit_result()
 
 
-def _maybe_generate_images_for_cases(*, base_name: str, cases: list[dict]) -> None:
+def _maybe_generate_images_for_cases(*, base_name: str, cases: list[dict], commit_result=None) -> None:
     """为每条 elite_idea_case 生成一张图，并将相对路径写回 case['image_path']。
 
     - 使用 case_title + case_content 作为主要依据
@@ -503,7 +521,7 @@ def _maybe_generate_images_for_cases(*, base_name: str, cases: list[dict]) -> No
         existing = str(case.get("image_path", "") or "").strip()
         if existing:
             abs_existing = os.path.join(PROJECT_ROOT, existing.replace("/", os.sep))
-            if os.path.exists(abs_existing):
+            if _is_valid_elite_image(abs_existing):
                 continue
 
         title = str(case.get("case_title", "") or "").strip()
@@ -531,20 +549,26 @@ def _maybe_generate_images_for_cases(*, base_name: str, cases: list[dict]) -> No
                 mime = "image/png"
             except Exception:
                 # resize 失败也尽量保存原图
-                pass
+                from io import BytesIO
+                from PIL import Image
+                with Image.open(BytesIO(img_bytes)) as image:
+                    image.verify()
+                with Image.open(BytesIO(img_bytes)) as image:
+                    image.load()
         except Exception:
             # 文生图失败：本地兜底生成一张确定性图案
             img_bytes = _fallback_pattern_png(seed=title + "\n" + content, target_w=target_w, target_h=target_h)
             mime = "image/png"
 
         try:
-            with open(abs_path, "wb") as f:
-                f.write(img_bytes)
+            atomic_write_bytes(Path(abs_path), img_bytes)
 
             rel_path = os.path.relpath(abs_path, PROJECT_ROOT)
             case["image_path"] = rel_path.replace(os.sep, "/")
         except Exception:
             continue
+        if commit_result is not None:
+            commit_result()
 
 
 def build_db_aligned_payload(elite_ideas_content: str, max_tokens: int = 2048) -> dict:
@@ -935,7 +959,7 @@ def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
                                 need_backfill_cards = True
                                 break
                             abs_p = os.path.join(PROJECT_ROOT, p.replace("/", os.sep))
-                            if not os.path.exists(abs_p):
+                            if not _is_valid_elite_image(abs_p):
                                 need_backfill_cards = True
                                 break
 
@@ -949,7 +973,7 @@ def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
                                     need_backfill_cases = True
                                     break
                                 abs_p = os.path.join(PROJECT_ROOT, p.replace("/", os.sep))
-                                if not os.path.exists(abs_p):
+                                if not _is_valid_elite_image(abs_p):
                                     need_backfill_cases = True
                                     break
 
@@ -1130,7 +1154,7 @@ def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
         try:
             cards = db_aligned_payload.get("elite_idea_cards", []) if isinstance(db_aligned_payload, dict) else []
             if isinstance(cards, list) and cards:
-                _maybe_generate_images_for_cards(base_name=base_name, cards=cards)
+                _maybe_generate_images_for_cards(base_name=base_name, cards=cards, commit_result=lambda: checkpoint.save(job))
         except Exception:
             pass
 
@@ -1140,7 +1164,7 @@ def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
         try:
             cases = db_aligned_payload.get("elite_idea_cases", []) if isinstance(db_aligned_payload, dict) else []
             if isinstance(cases, list) and cases:
-                _maybe_generate_images_for_cases(base_name=base_name, cases=cases)
+                _maybe_generate_images_for_cases(base_name=base_name, cases=cases, commit_result=lambda: checkpoint.save(job))
         except Exception:
             pass
 
@@ -1231,7 +1255,7 @@ def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
         cases = db_aligned_payload.get("elite_idea_cases", [])
         media_ready = not _should_generate_elite_ideas_images() or all(
             isinstance(case, dict) and isinstance(case.get("image_path"), str) and
-            os.path.isfile(os.path.join(PROJECT_ROOT, case["image_path"].replace("/", os.sep)))
+            _is_valid_elite_image(os.path.join(PROJECT_ROOT, case["image_path"].replace("/", os.sep)))
             for case in cases)
         job["complete"] = db_payload_error is None and len(db_aligned_payload.get("elite_idea_cards", [])) >= 2 and media_ready
         try:
