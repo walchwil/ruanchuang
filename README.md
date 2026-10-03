@@ -34,6 +34,52 @@ Oppo Edu App 是一个基于 AI 的智能教育辅助系统，为学习者提供
 ├── test/                   # 测试脚本
 ├── rec/                    # 推荐引擎
 └── run/                    # 运行脚本
+```
+
+## 数据存储边界
+
+项目按用途分开存储：
+
+- `data/`：聊天历史、上传文件、讲义和简报等过程产物，继续使用文件存储。
+- `Learning_DB-master`：用户、源文档、每日简报、复习日志和知识树提问轨迹等结构化数据。主服务通过
+  `LEARNING_DB_API_BASE_URL` 调用它；本地默认 SQLite，Compose 使用 MySQL。
+- `chroma_db/`：知识树 RAG 的向量索引，由 `KNOWLEDGE_TREE_CHROMA_PATH` 配置，已加入忽略列表。
+- `Mem0`：长期记忆能力，作为独立服务接入，不替代关系数据库。
+
+本地初始化关系数据库（不需要 MySQL 或 Docker）：
+
+```bash
+python DB/migrate.py
+python DB/check_schema.py
+```
+
+使用 Compose 前，复制 `.env.example` 为 `.env` 并填写 `JWT_SECRET_KEY`、
+`MYSQL_ROOT_PASSWORD` 和 `MYSQL_PASSWORD`。需要启用 RAG 容器依赖时，将
+`compose.yaml` 中的 `INSTALL_KNOWLEDGE_TREE_DEPS` 改为 `1`；只做离线链路验证时可设置
+`KNOWLEDGE_TREE_EMBEDDING_MODE=hash`。
+
+知识树问答接口 `/api/v1/qa/ask` 继续兼容原来的 `sessionId` 和 `query`，前端可以额外传入
+`treeId`、`nodeId`、`nodePath`、`nodeTitle`、`userId`。服务会把提问轨迹写入
+`knowledge_tree_questions`，并在响应中返回 `retrievedNodeIds`、`rewrittenQuery` 和
+`retrievalLatencyMs`，便于前端定位当前节点和后续评估召回率。`deferAnalysis` 默认为 `true`，
+学习分析在回答返回后异步生成，避免额外的分析模型调用阻塞课堂问答首字节。
+
+前端请求示例：
+
+```json
+{
+  "sessionId": "课堂-20260930-01",
+  "userId": 7,
+  "treeId": "root-概率论",
+  "nodeId": "node-条件概率",
+  "nodePath": ["概率论", "条件概率"],
+  "nodeTitle": "条件概率",
+  "query": "它为什么这样算？"
+}
+```
+
+离线评估可以使用 `knowledge_tree/retrieval_metrics.py` 计算 Recall@K、MRR、平均检索耗时和
+P95 检索耗时。线上每次问答已记录检索节点 ID 和 `retrievalLatencyMs`，后续可以直接沉淀标注集。
 
 ## Chat 三层记忆（/chat 接口）
 
