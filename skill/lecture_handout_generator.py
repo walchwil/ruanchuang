@@ -6,6 +6,7 @@ import threading
 from datetime import datetime, timezone
 from openai import OpenAI
 from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR
+from .briefing_storage import atomic_write_text
 
 # 初始化客户端
 client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL)
@@ -131,13 +132,12 @@ def generate_handout_json(text, filename=""):
         return None
 
 
-def save_handout_local(filename, json_data):
+def save_handout_local(filename, json_data, *, directory=None):
     """将讲义 JSON 保存到本地"""
     base_name = os.path.splitext(filename)[0]
-    json_path = os.path.join(HANDOUT_DIR, f"{base_name}_handout.json")
+    json_path = os.path.join(directory or HANDOUT_DIR, f"{base_name}_handout.json")
 
-    with open(json_path, "w", encoding="utf-8") as f:
-        f.write(json_data)
+    atomic_write_text(json_path, json_data)
 
     print(f"💾 讲义已保存: {json_path}")
     return json_path
@@ -196,7 +196,7 @@ def handout_to_markdown(handout_dict):
     return "\n".join(lines)
 
 
-def process_pdf_to_handout(pdf_path, filename=None, max_pages=30):
+def process_pdf_to_handout(pdf_path, filename=None, max_pages=30, *, archive_directory=None, commit_result=None):
     """
     处理 PDF 并生成讲义的主函数
 
@@ -233,7 +233,11 @@ def process_pdf_to_handout(pdf_path, filename=None, max_pages=30):
         parsed = {"raw_output": json_str, "error": "JSON 解析失败", "created_at": created_at}
 
     # 4. 保存到本地（含 created_at）
-    archived_path = save_handout_local(fname, json_str)
+    if commit_result is not None:
+        if "error" in parsed:
+            raise ValueError("AI handout is not valid JSON; original retained")
+        commit_result(parsed)
+    archived_path = save_handout_local(fname, json_str, directory=archive_directory)
 
     # 5. 生成 Markdown 版本
     markdown_content = ""
@@ -242,8 +246,7 @@ def process_pdf_to_handout(pdf_path, filename=None, max_pages=30):
             markdown_content = handout_to_markdown(parsed)
             # 同时保存 Markdown 文件
             md_path = archived_path.replace("_handout.json", "_handout.md")
-            with open(md_path, "w", encoding="utf-8") as f:
-                f.write(markdown_content)
+            atomic_write_text(md_path, markdown_content)
             print(f"📄 Markdown 讲义已保存: {md_path}")
         except Exception as e:
             print(f"⚠️ Markdown 转换失败: {e}")

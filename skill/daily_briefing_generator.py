@@ -7,6 +7,14 @@ from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
 from openai import OpenAI
 from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR
+from .briefing_storage import (
+    find_daily_brief_path,
+    load_latest_handout,
+    load_today_handouts as load_handouts_from_storage,
+    normalize_source_handouts,
+    save_daily_brief_payload as save_brief_to_storage,
+    to_minimal_daily_brief_response as minimal_brief_response,
+)
 
 import requests
 
@@ -25,79 +33,15 @@ EBBINGHAUS_INTERVALS = [1, 2, 4, 7, 15, 30, 60, 120]  # stage 0->1 间隔1天, �
 
 
 def _normalize_source_handouts(source_handouts: object) -> str:
-    """将 source_handouts 归一化为可读字符串（兼容 list/str）。"""
-
-    if isinstance(source_handouts, str):
-        return source_handouts.strip()
-    if isinstance(source_handouts, list):
-        items: list[str] = []
-        for x in source_handouts:
-            if isinstance(x, str) and x.strip():
-                items.append(x.strip())
-        return "、".join(items)
-    return ""
+    return normalize_source_handouts(source_handouts)
 
 
 def _find_daily_brief_path(*, user_id: int, target_date: str) -> str:
-    """定位某天的简报文件路径。
-
-    兼容两种落盘命名：
-    - 旧：brief_{target_date}_user{user_id}.json
-    - 新：brief_{target_date}_user{user_id}_{ts}.json
-    优先旧文件；否则取新文件中修改时间最新的一份。
-    """
-
-    candidates: list[str] = []
-
-    # 旧命名（历史接口）
-    legacy_path = os.path.join(DAILY_BRIEFS_DIR, f"brief_{target_date}_user{user_id}.json")
-    if os.path.isfile(legacy_path):
-        candidates.append(legacy_path)
-
-    # 新命名（保存完整 payload 的归档文件）
-    pattern = os.path.join(DAILY_BRIEFS_DIR, f"brief_{target_date}_user{user_id}_*.json")
-    candidates.extend([p for p in glob.glob(pattern) if os.path.isfile(p)])
-
-    if not candidates:
-        raise FileNotFoundError(f"未找到简报文件: {legacy_path} 或 {pattern}，请先生成今日简报")
-
-    # 选择“最新被写入”的那一份：更符合“更新最新简报”的直觉
-    return max(candidates, key=os.path.getmtime)
+    return find_daily_brief_path(daily_briefs_dir=DAILY_BRIEFS_DIR, user_id=user_id, target_date=target_date)
 
 
 def load_today_handouts(target_date: str = None) -> list[dict]:
-    """
-    扫描 handouts 目录，加载目标日期（默认今天）生成的所有讲义。
-    匹配规则：JSON 文件内 meta.generated_at == target_date
-    """
-    if target_date is None:
-        target_date = datetime.now().strftime("%Y-%m-%d")
-
-    handouts = []
-    if not os.path.isdir(HANDOUT_DIR):
-        return handouts
-
-    for fname in os.listdir(HANDOUT_DIR):
-        if not fname.endswith("_handout.json"):
-            continue
-        fpath = os.path.join(HANDOUT_DIR, fname)
-        try:
-            with open(fpath, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            # 优先用 meta.generated_at 匹配，兜底用文件修改时间
-            generated_at = data.get("meta", {}).get("generated_at", "")
-            if generated_at == target_date:
-                handouts.append(data)
-                continue
-            # 兜底：检查文件修改日期
-            mtime = os.path.getmtime(fpath)
-            if datetime.fromtimestamp(mtime).strftime("%Y-%m-%d") == target_date:
-                handouts.append(data)
-        except Exception as e:
-            print(f"⚠️ 读取讲义失败 {fname}: {e}")
-
-    return handouts
-
+    return load_handouts_from_storage(handout_dir=HANDOUT_DIR, target_date=target_date)
 
 def _compress_handout(handout: dict) -> str:
     """将单份讲义压缩为简洁的文本摘要，供 LLM 合成简报使用"""
@@ -669,73 +613,11 @@ def process_pdf_to_daily_brief_for_db(
 
 
 def load_latest_handout_from_storage(*, source_file: str | None = None, handout_filename: str | None = None) -> dict:
-    """从 data/handouts 中读取讲义 JSON。
-
-    用途：当客户端不再上传 PDF，而是希望基于已存储讲义生成简报时使用。
-
-    参数：
-    - handout_filename: 例如 "upload_handout.json"（优先）
-    - source_file: 例如 "upload.pdf"，将匹配 meta.source_file
-    """
-
-    if handout_filename:
-        fname = os.path.basename(handout_filename)
-        path = handout_filename if os.path.isabs(handout_filename) else os.path.join(HANDOUT_DIR, fname)
-        if not os.path.exists(path):
-            raise FileNotFoundError(f"未找到讲义文件: {path}")
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            raise ValueError("讲义内容不是合法 JSON 对象")
-        return data
-
-    if not source_file:
-        # 不提供任何定位信息时，默认取最新的一份讲义（按修改时间）
-        if not os.path.isdir(HANDOUT_DIR):
-            raise FileNotFoundError(f"讲义目录不存在: {HANDOUT_DIR}")
-
-        candidates = [
-            os.path.join(HANDOUT_DIR, fn)
-            for fn in os.listdir(HANDOUT_DIR)
-            if fn.endswith("_handout.json")
-        ]
-        if not candidates:
-            raise FileNotFoundError(f"讲义目录为空: {HANDOUT_DIR}")
-
-        latest_path = max(candidates, key=os.path.getmtime)
-        with open(latest_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            raise ValueError("讲义内容不是合法 JSON 对象")
-        return data
-
-    if not os.path.isdir(HANDOUT_DIR):
-        raise FileNotFoundError(f"讲义目录不存在: {HANDOUT_DIR}")
-
-    candidates: list[str] = []
-    for fname in os.listdir(HANDOUT_DIR):
-        if not fname.endswith("_handout.json"):
-            continue
-        fpath = os.path.join(HANDOUT_DIR, fname)
-        try:
-            with open(fpath, "r", encoding="utf-8") as f:
-                obj = json.load(f)
-            meta_source = (obj.get("meta", {}) or {}).get("source_file", "")
-            if meta_source == source_file or os.path.basename(meta_source) == os.path.basename(source_file):
-                candidates.append(fpath)
-        except Exception:
-            continue
-
-    if not candidates:
-        raise FileNotFoundError(f"未找到与 source_file 匹配的讲义: {source_file}")
-
-    latest_path = max(candidates, key=os.path.getmtime)
-    with open(latest_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if not isinstance(data, dict):
-        raise ValueError("讲义内容不是合法 JSON 对象")
-    return data
-
+    return load_latest_handout(
+        handout_dir=HANDOUT_DIR,
+        source_file=source_file,
+        handout_filename=handout_filename,
+    )
 
 def process_handout_to_daily_brief_for_db(
     *,
@@ -755,46 +637,15 @@ def process_handout_to_daily_brief_for_db(
 
 
 def save_daily_brief_payload(*, payload: dict, user_id: int) -> str:
-    """将“完整简报 payload”保存到 data/daily_briefs/ 并返回路径。"""
-
-    os.makedirs(DAILY_BRIEFS_DIR, exist_ok=True)
-
-    # 落盘前：尝试写入 Learning_DB，并回填 daily_brief_id
-    try:
-        if isinstance(payload, dict):
-            payload.setdefault("user_id", user_id)
-            payload.setdefault("origin", payload.get("origin") or "PDF")
-            payload.setdefault("User_reflect", payload.get("User_reflect") or payload.get("user_reflect") or "")
-            daily_brief_id = _try_persist_daily_brief_to_learning_db_api(payload)
-            if daily_brief_id is not None:
-                payload["daily_brief_id"] = daily_brief_id
-    except Exception:
-        pass
-
-    day = datetime.now().strftime("%Y-%m-%d")
-    ts = int(time.time())
-    path = os.path.join(DAILY_BRIEFS_DIR, f"brief_{day}_user{user_id}_{ts}.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    return path
-
+    return save_brief_to_storage(
+        payload=payload,
+        user_id=user_id,
+        daily_briefs_dir=DAILY_BRIEFS_DIR,
+        persist=_try_persist_daily_brief_to_learning_db_api,
+    )
 
 def to_minimal_daily_brief_response(*, payload: dict) -> dict:
-    """将完整 payload 裁剪为接口最小返回结构。"""
-
-    prompt_questions = payload.get("prompt_questions")
-    if not isinstance(prompt_questions, list):
-        prompt_questions = []
-    prompt_questions = [q for q in prompt_questions if isinstance(q, str) and q.strip()]
-
-    return {
-        "posterior_insight": payload.get("posterior_insight", ""),
-        "key_concepts": payload.get("key_concepts", ""),
-        "prompt_questions": prompt_questions,
-        "created_at": payload.get("created_at") or "",
-        "updated_at": payload.get("updated_at") or "",
-    }
-
+    return minimal_brief_response(payload=payload)
 
 # ─────────────────────────────────────────────
 # 以下为每日简报「更新」相关函数

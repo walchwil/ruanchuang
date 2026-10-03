@@ -6,6 +6,8 @@ from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
 
 from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME
+from run.services.elite_ideas_persistence import _atomic_write_json
+from run.services.learning_db import api_base_url, requests_session_for_url
 
 
 DATA_SCREENSHOT_ROOT = os.path.join("data", "data_screenshot")
@@ -40,11 +42,9 @@ def _extract_date_from_saved_record(record: dict) -> str:
     return str(dt)[:10]
 
 
-def _resolve_screenshot_files_for_date(*, target_date: str, analysis_dir: str) -> list[str]:
+def _resolve_screenshot_files_for_date(*, target_date: str, analysis_dir: str, user_id: int) -> list[str]:
     if not os.path.isdir(analysis_dir):
-        raise FileNotFoundError(
-            f"未找到目录: {analysis_dir}，请先通过上传截图生成截图提取结果（*_full_info.json）。"
-        )
+        return []
 
     candidates: list[str] = []
     for fname in os.listdir(analysis_dir):
@@ -56,15 +56,10 @@ def _resolve_screenshot_files_for_date(*, target_date: str, analysis_dir: str) -
         try:
             record = _load_json(fpath)
             rec_date = _extract_date_from_saved_record(record)
-            if rec_date == target_date:
+            if rec_date == target_date and isinstance(record.get("user_id"), int) and record["user_id"] == user_id:
                 candidates.append(fpath)
         except Exception:
             continue
-
-    if not candidates:
-        raise FileNotFoundError(
-            f"未在 {analysis_dir} 找到日期为 {target_date} 的 *_full_info.json。"
-        )
 
     candidates.sort(key=os.path.getmtime, reverse=True)
     return candidates
@@ -80,11 +75,11 @@ def _load_screenshot_info(path: str) -> dict:
             "screenshot_datetime": record.get("screenshot_datetime"),
             "saved_at": record.get("saved_at"),
         },
-        "extracted": record.get("data", record),
+        "extracted": record.get("analyzer_result", record).get("data", record.get("analyzer_result", record)),
     }
 
 
-def _load_all_briefs_by_date(*, target_date: str, daily_briefs_dir: str) -> tuple[list[dict], list[str]]:
+def _load_all_briefs_by_date(*, target_date: str, daily_briefs_dir: str, user_id: int) -> tuple[list[dict], list[str]]:
     pattern = os.path.join(daily_briefs_dir, f"brief_{target_date}_user*.json")
     paths = [p for p in glob.glob(pattern) if os.path.isfile(p)]
     if not paths:
@@ -94,12 +89,47 @@ def _load_all_briefs_by_date(*, target_date: str, daily_briefs_dir: str) -> tupl
 
     paths.sort(key=os.path.getmtime, reverse=True)
     briefs: list[dict] = []
+    owned_paths: list[str] = []
     for p in paths:
         try:
-            briefs.append(_load_json(p))
+            record = _load_json(p)
+            if isinstance(record.get("user_id"), int) and record["user_id"] == user_id:
+                briefs.append(record)
+                owned_paths.append(p)
         except Exception:
-            briefs.append({})
-    return briefs, paths
+            continue
+    if not briefs: raise FileNotFoundError(f"日期 {target_date} 没有当前账号的简报")
+    return briefs, owned_paths
+
+
+def _owned_remote_screenshots(target_date, user_id, existing_ids):
+    """Recover inputs from durable DB even on a generation node without the original archive directory."""
+    if os.getenv("LEARNING_DB_DISABLE") == "1": return [], []
+    base = api_base_url()
+    found, paths = [], []
+    params = {"user_id": user_id, "target_date": target_date, "limit": 100}
+    with requests_session_for_url(base) as session:
+        while True:
+            response = session.get(f"{base}/photos", params=params, timeout=10)
+            response.raise_for_status()
+            page = response.json()
+            for photo in page:
+                if photo["user_id"] != user_id: raise ValueError("Wrong screenshot input owner")
+                key = f"user{user_id}_{photo['id']}"
+                if not photo["analyzed"] or key in existing_ids: continue
+                detail = session.get(f"{base}/photos/{photo['id']}/analysis", params={"user_id": user_id}, timeout=10)
+                detail.raise_for_status()
+                record = detail.json()
+                if record["user_id"] != user_id or record["id"] != photo["id"]: raise ValueError("Wrong screenshot analysis owner")
+                found.append({"meta": {"source_file": photo["file_name"], "screenshot_datetime": photo["created_at"], "photo_id": key},
+                    "extracted": record["analysis"].get("data", record["analysis"])})
+                paths.append(f"photo:{photo['id']}")
+                existing_ids.add(key)
+            if len(page) < 100: break
+            cursor = (page[-1]["created_at"], page[-1]["id"])
+            if cursor == (params.get("before_created_at"), params.get("before_id")): raise ValueError("Screenshot input cursor did not advance")
+            params.update(before_created_at=cursor[0], before_id=cursor[1])
+    return found, paths
 
 
 def _brief_minimal_view(brief: dict) -> dict:
@@ -168,12 +198,14 @@ def process_sparklink_brief(
         daily_briefs_dir,
         f"sparklink_brief_{date_a}_{date_b}_user{user_id}.json",
     )
+    if user_id <= 0: raise ValueError("SparkyLink requires a known input owner")
+    scope_path = archived_at + ".scope"
 
     # Cache: if already generated and caller doesn't force regeneration, reuse on-disk file.
-    if not force_regen and os.path.exists(archived_at):
+    if not force_regen and os.path.exists(archived_at) and os.path.exists(scope_path):
         try:
             cached = _load_json(archived_at)
-            if isinstance(cached, dict):
+            if isinstance(cached, dict) and cached.get("user_id") == user_id and _load_json(scope_path) == {"user_id": user_id, "version": 1}:
                 _validate_brief_schema(cached)
                 return {
                     "success": True,
@@ -193,10 +225,20 @@ def process_sparklink_brief(
 
     start = time.time()
 
-    screenshot_paths = _resolve_screenshot_files_for_date(target_date=date_a, analysis_dir=analysis_dir)
+    screenshot_paths = _resolve_screenshot_files_for_date(target_date=date_a, analysis_dir=analysis_dir, user_id=user_id)
     extracurricular = [_load_screenshot_info(p) for p in screenshot_paths]
+    existing_ids = {_load_json(p).get("photo_id") for p in screenshot_paths}
+    try:
+        recovered, remote_paths = _owned_remote_screenshots(date_a, user_id, existing_ids)
+        extracurricular.extend(recovered)
+        screenshot_paths.extend(remote_paths)
+    except Exception:
+        # An outage must not silently generate from only part of the available owned input set.
+        # Archived inputs suffice only when no remote history service has been configured/enabled.
+        if os.getenv("LEARNING_DB_DISABLE") != "1": raise
+    if not extracurricular: raise FileNotFoundError(f"日期 {date_a} 没有可验证归属的截图分析，旧无归属结果保留待迁移")
 
-    in_class_briefs, brief_paths = _load_all_briefs_by_date(target_date=date_b, daily_briefs_dir=daily_briefs_dir)
+    in_class_briefs, brief_paths = _load_all_briefs_by_date(target_date=date_b, daily_briefs_dir=daily_briefs_dir, user_id=user_id)
 
     prompt_payload = _build_prompt_payload(
         date_a=date_a,
@@ -302,8 +344,8 @@ def process_sparklink_brief(
     wrote_path = ""
     if save_to_file:
         os.makedirs(daily_briefs_dir, exist_ok=True)
-        with open(archived_at, "w", encoding="utf-8") as f:
-            json.dump(briefing, f, ensure_ascii=False, indent=2)
+        _atomic_write_json(archived_at, briefing)
+        _atomic_write_json(scope_path, {"user_id": user_id, "version": 1})
         wrote_path = archived_at
 
     return {
