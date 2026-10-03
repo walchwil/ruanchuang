@@ -26,6 +26,7 @@ import com.example.help_stu_agent.data.local.UserManager
 import com.example.help_stu_agent.data.repo.KnowledgeCardRepository
 import com.example.help_stu_agent.ui.uploadPdf.PdfBackendPipeline
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -48,6 +49,19 @@ private sealed class DetailState {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun KnowledgeCardDetailPage(
+    cardId: String,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val userManager = remember { UserManager(context) }
+    val userId by userManager.userIdFlow.collectAsState(initial = null)
+    // Dispose all presentation state and in-flight UI callbacks when either identity changes.
+    key(cardId, userId) { KnowledgeCardDetailContent(cardId, onBack) }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun KnowledgeCardDetailContent(
     cardId: String,
     onBack: () -> Unit
 ) {
@@ -115,6 +129,8 @@ fun KnowledgeCardDetailPage(
                 } else {
                     state = DetailState.Error("未找到该卡片数据")
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 state = DetailState.Error("数据解析失败: ${e.message}")
             }
@@ -216,12 +232,15 @@ fun KnowledgeCardDetailPage(
                                         if (!com.example.help_stu_agent.data.sync.CardReflectionQueue.deliver(context, userId, task.requestId)) {
                                             throw Exception("反思已保存，等待原账号联网同步")
                                         }
+                                        if (userManager.userIdFlow.first() != userId) return@launch
                                         if (reflectionText == submitted) reflectionText = ""
 
                                         // 3. 触发 UI 刷新读取新数据
                                         refreshTrigger++
 
                                         Toast.makeText(context, "反思保存成功！", Toast.LENGTH_SHORT).show()
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
                                     } catch (e: Exception) {
                                         Toast.makeText(context, "保存失败：${e.message}", Toast.LENGTH_SHORT).show()
                                     } finally {

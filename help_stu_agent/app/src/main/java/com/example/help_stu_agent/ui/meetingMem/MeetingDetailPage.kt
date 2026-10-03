@@ -16,6 +16,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.help_stu_agent.data.db.MeetingMinutesEntity
+import com.example.help_stu_agent.data.local.UserManager
+import kotlinx.coroutines.CancellationException
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -24,12 +26,18 @@ fun MeetingDetailPage(
     onBack: () -> Unit,
     viewModel: MeetingViewModel = viewModel(factory = MeetingViewModel.factory(LocalContext.current))
 ) {
-    var meeting by remember { mutableStateOf<MeetingMinutesEntity?>(null) }
-    var loading by remember { mutableStateOf(true) }
+    val context = LocalContext.current
+    val userManager = remember { UserManager(context) }
+    val userId by userManager.userIdFlow.collectAsState(initial = null)
+    var meeting by remember(meetingId, userId) { mutableStateOf<MeetingMinutesEntity?>(null) }
+    var loading by remember(meetingId, userId) { mutableStateOf(true) }
 
-    LaunchedEffect(meetingId) {
-        meeting = viewModel.getMeetingById(meetingId)
-        loading = false
+    LaunchedEffect(meetingId, userId) {
+        try {
+            meeting = viewModel.getMeetingById(meetingId)?.takeIf { it.userId == userId }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } finally { loading = false }
     }
 
     Scaffold(

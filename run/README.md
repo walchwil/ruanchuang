@@ -411,9 +411,9 @@ legacy card/brief relationships need reviewed migration, not title/date matching
 ## Native Android storage verification
 
 `test/verify_android_storage.ps1` builds cached debug/test APKs, runs 120 JVM
-checks, installs them on the selected test device, and runs six real Android
+checks, installs them on the selected disposable emulator, and runs nine real Android
 storage checks. It inspects the instrumentation verdict because adb can return
-exit 0 even for test failures. Supply `-Serial` to select a disposable test device.
+exit 0 even for test failures. Supply `-Serial` to select a disposable emulator.
 This changes the test app's database state and should run on an emulator/test
 installation, not a user's real installation containing business records.
 
@@ -425,6 +425,12 @@ path and ANDROID_AVD_HOME to .android/avd. Run emulator/emulator.exe with
 -memory 2048 -cores 2`. Once booted, run the PowerShell verification script.
 The tests validate migration, real Room pruning, large-body native reads,
 reflection-file/WorkManager account protection and native SQLite reclamation.
+Three additional checks render the actual card, meeting and Elite-instance
+detail composables, inspect accessibility nodes after login switching/logout,
+restore original-account presentation and preserve pending Room originals.
+Card switching also resets the reflection input to the selected card. The
+meeting transport is an offline substitute; these UI checks do not require
+generated content or prove production networking/all navigation interactions.
 They do not prove production networking, cloud-model quality, full UI flows or
 long-term app-wide storage limits. Stop the test emulator after use.
 

@@ -14,6 +14,8 @@ import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -32,14 +34,26 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.help_stu_agent.data.repo.resolveEliteIdeaImage
+import com.example.help_stu_agent.data.local.UserManager
 import androidx.core.net.toUri
 
 @Composable
 fun EliteIdeaDetailPage(
     instance: RealizationInstance,
     category: String = "",
+    viewerId: Int?,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
+    val userManager = remember { UserManager(context) }
+    val userId by userManager.userIdFlow.collectAsState(initial = null)
+    if (userId != viewerId) {
+        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("当前账号无法查看此实例")
+            TextButton(onClick = onBack) { Text("返回") }
+        }
+        return
+    }
     val headerImageModel = resolveEliteIdeaImage(instance.localImagePath, instance.imageUrl)
 
     val scrollState = rememberScrollState()

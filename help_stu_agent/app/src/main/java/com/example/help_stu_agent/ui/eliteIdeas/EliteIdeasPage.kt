@@ -52,7 +52,7 @@ import kotlin.math.ceil
 @Composable
 fun EliteIdeasPage(
     onBack: () -> Unit,
-    onOpenIdeaDetail: (RealizationInstance) -> Unit
+    onOpenIdeaDetail: (RealizationInstance, Int?) -> Unit
 ) {
     var calendarExpanded by remember { mutableStateOf(false) }
     var currentMonth by remember { mutableStateOf(YearMonth.now()) }
@@ -219,7 +219,7 @@ fun EliteIdeasPage(
                         TextButton(onClick = { detailRetry++ }, modifier = Modifier.fillMaxWidth()) { Text("暂时无法读取实例，点击重试") }
                     }
                     items(instances) { instance ->
-                        InstanceCard(instance = instance, onClick = { onOpenIdeaDetail(instance) })
+                        InstanceCard(instance = instance, onClick = { onOpenIdeaDetail(instance, userId) })
                     }
                 }
             }

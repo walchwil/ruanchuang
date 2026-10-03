@@ -1,5 +1,6 @@
 param([string]$Serial = 'emulator-5554')
 $ErrorActionPreference = 'Stop'
+if ($Serial -notmatch '^emulator-\d+$') { throw 'Use a disposable emulator; these tests modify storage and login state' }
 $workspace = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if ((Split-Path -Qualifier $workspace) -ne 'D:') { throw 'Keep verification runtimes and caches on D:' }
 $env:JAVA_HOME = Join-Path $workspace '.jdk/dist/jdk-17.0.20.1+1'
@@ -21,10 +22,11 @@ try {
         & $adb -s $Serial install -r $artifact
         if ($LASTEXITCODE -ne 0) { throw "Failed to install $artifact" }
     }
-    $result = & $adb -s $Serial shell am instrument -w -r -e class com.example.help_stu_agent.StorageRuntimeTest com.example.help_stu_agent.test/androidx.test.runner.AndroidJUnitRunner
+    $result = & $adb -s $Serial shell am instrument -w -r -e class 'com.example.help_stu_agent.StorageRuntimeTest,com.example.help_stu_agent.DetailAccountRuntimeTest' com.example.help_stu_agent.test/androidx.test.runner.AndroidJUnitRunner
+    $runnerExit = $LASTEXITCODE
     $result | Tee-Object -FilePath (Join-Path $env:TEMP 'android-storage-instrumentation.log')
     # adb can exit 0 when instrumentation fails; inspect the actual runner verdict.
-    if ($LASTEXITCODE -ne 0 -or ($result -join "`n") -notmatch '(?m)^OK \(6 tests\)\r?$') {
+    if ($runnerExit -ne 0 -or ($result -join "`n") -notmatch '(?m)^OK \(9 tests\)\r?$') {
         throw 'Native Android storage verification failed; inspect the saved instrumentation log'
     }
 } finally { Pop-Location }

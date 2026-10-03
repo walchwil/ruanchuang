@@ -228,10 +228,14 @@ fun AppNavGraph(
         composable(AppRoutes.EliteIdeas) {
             EliteIdeasPage(
                 onBack = { navController.popBackStack() },
-                onOpenIdeaDetail = { instance ->
+                onOpenIdeaDetail = { instance, viewer ->
                     navController.currentBackStackEntry
                         ?.savedStateHandle
                         ?.set("selected_elite_instance", instance)
+                    // Presentation identity only; this does not assign ownership to legacy content.
+                    navController.currentBackStackEntry
+                        ?.savedStateHandle
+                        ?.set("selected_elite_viewer", viewer)
 
                     navController.navigate(AppRoutes.EliteIdeaDetail) {
                         launchSingleTop = true
@@ -287,6 +291,7 @@ fun AppNavGraph(
             if (instance != null) {
                 EliteIdeaDetailPage(
                     instance = instance,
+                    viewerId = navController.previousBackStackEntry?.savedStateHandle?.get<Int>("selected_elite_viewer"),
                     onBack = { navController.popBackStack() }
                 )
             }
