@@ -128,7 +128,7 @@ class PdfDerivativeCheck(unittest.TestCase):
             handout_to_markdown=lambda body: "# handout", load_latest_handout_from_storage=self.loader,
             process_handout_to_daily_brief_for_db=self.brief, to_minimal_daily_brief_response=to_minimal_daily_brief_response,
             _build_daily_brief_create_payload=daily_payload, time=time, os=os,
-            project_root=str(self.directory), ELITE_IDEAS_DIR=str(self.directory),
+            project_root=str(self.directory), ELITE_IDEAS_DIR=str(self.directory), pending_elite_generations=lambda *args: [],
             PDF_JOBS=PdfJobStore(self.directory / "trees"),
             replay_owned_files=lambda *args: None, replay_link_archives=lambda *args: None,
             replay_legacy_archives=lambda *args: None,

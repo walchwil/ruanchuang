@@ -119,7 +119,7 @@ class PdfHistoryCheck(unittest.TestCase):
             PDF_DERIVATIVES=PdfDerivativeStore(self.directory / "derivatives"),
             _build_daily_brief_create_payload=lambda body: body, handout_to_markdown=lambda body: "",
             try_deliver_pdf_tree=try_deliver_pdf_tree, replay_pdf_history=replay_pdf_history,
-            project_root=str(self.directory), ELITE_IDEAS_DIR=str(self.directory),
+            project_root=str(self.directory), ELITE_IDEAS_DIR=str(self.directory), pending_elite_generations=lambda *args: [],
             replay_owned_files=lambda *args: None, replay_link_archives=lambda *args: None,
             replay_legacy_archives=lambda *args: None,
             replay_card_reflections=lambda *args: None, _update_briefing_via_llm=None, generate_prompt_questions=None,

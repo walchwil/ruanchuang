@@ -18,6 +18,8 @@ from datetime import datetime
 from pathlib import Path
 from run.services.sparky_history import _generation_lock, _archive_lock
 from run.services.elite_ideas_persistence import _atomic_write_json
+from run.services.elite_generation import EliteGenerationCheckpoint
+from run.services.elite_history import owned_filename
 from .briefing_storage import atomic_write_text
 from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR
 
@@ -438,8 +440,9 @@ def _maybe_generate_images_for_cards(*, base_name: str, cards: list[dict]) -> No
         if not isinstance(card, dict):
             continue
 
-        # 已有图片则不重复生成
-        if str(card.get("image_path", "") or "").strip():
+        # 已有图片且文件存在则不重复生成
+        existing = str(card.get("image_path", "") or "").strip()
+        if existing and os.path.isfile(os.path.join(PROJECT_ROOT, existing.replace("/", os.sep))):
             continue
 
         meta_idea_name = str(card.get("meta_idea_name", "") or "").strip()
@@ -841,20 +844,41 @@ def process_handout_to_elite_ideas(
     output_dir: str = ELITE_IDEAS_OUTPUT_DIR,
     force_regen: bool = False,
     daily_brief_id: int | None = None,
+    user_id: int | None = None,
+    _resume_accepted: bool = False,
 ) -> dict:
     """从已落盘讲义中提取 Elite Ideas，并生成 DB 对齐结构。
 
     具备缓存机制：若已存在对应的 *_elite_ideas_db.json 且结构完整（>=2 cards），则直接复用。
     """
 
-    handout_path = _resolve_handout_path(source_file=source_file, handout_filename=handout_filename)
+    if user_id is not None:
+        if type(user_id) is not int or user_id <= 0:
+            raise ValueError("Invalid Elite generation owner")
+        owned_filename(os.path.basename(handout_filename or ""), user_id, "_handout.json")
+    try:
+        handout_path = _resolve_handout_path(source_file=source_file, handout_filename=handout_filename)
+    except FileNotFoundError:
+        # An accepted snapshot survives removal of its handout processing export.
+        if not save_to_file or not handout_filename:
+            raise
+        handout_path = os.path.join(HANDOUT_DIR, os.path.basename(handout_filename))
+        checkpoint = EliteGenerationCheckpoint(Path(output_dir,
+            f"{_base_name_from_handout_path(handout_path)}_elite_ideas_db.json"))
+        if checkpoint.read() is None:
+            raise
     base_name = _base_name_from_handout_path(handout_path)
     archive = Path(output_dir, f"{base_name}_elite_ideas_db.json").resolve()
     # Background generation and HTTP retries must share the same output/cache boundary.
     with _generation_lock(str(archive)), _archive_lock(archive):
-        result = _process_handout_to_elite_ideas(handout_path=handout_path,
-            max_tokens=max_tokens, temperature=temperature, save_to_file=save_to_file,
-            output_dir=output_dir, force_regen=force_regen)
+        try:
+            result = _process_handout_to_elite_ideas(handout_path=handout_path,
+                max_tokens=max_tokens, temperature=temperature, save_to_file=save_to_file,
+                output_dir=output_dir, force_regen=force_regen, daily_brief_id=daily_brief_id, user_id=user_id,
+                resume_accepted=_resume_accepted)
+        except OSError:
+            return {"success": False, "stage": "persist_failed", "output_json_path": None,
+                "error": "Elite Ideas 检查点读写失败（请检查运行目录权限/磁盘空间）"}
         if daily_brief_id is not None and result.get("success") and save_to_file:
             payload = result.get("db_aligned_payload")
             if isinstance(payload, dict) and isinstance(payload.get("elite_idea_cards"), list):
@@ -864,20 +888,28 @@ def process_handout_to_elite_ideas(
                 # Preserve best-effort association, without exposing a truncated archive or racing regeneration.
                 try:
                     _atomic_write_json(result["output_json_path"], payload)
+                    checkpoint = EliteGenerationCheckpoint(result["output_json_path"])
+                    state = checkpoint.read()
+                    if state:
+                        state["request"]["daily_brief_id"] = daily_brief_id
+                        state["payload"] = payload
+                        checkpoint.save(state)
                 except OSError:
                     pass
         return result
 
 
 def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
-                                  save_to_file, output_dir, force_regen):
+                                  save_to_file, output_dir, force_regen, daily_brief_id, user_id, resume_accepted):
     start_time = time.time()
     base_name = _base_name_from_handout_path(handout_path)
 
     output_json_path = os.path.join(output_dir, f"{base_name}_elite_ideas_db.json")
     output_md_path = os.path.join(output_dir, f"{base_name}_elite_ideas.md")
+    checkpoint = EliteGenerationCheckpoint(output_json_path) if save_to_file else None
+    saved = checkpoint.read() if checkpoint else None
 
-    if not force_regen and os.path.exists(output_json_path):
+    if not force_regen and not (saved and not saved["complete"]) and os.path.exists(output_json_path):
         try:
             # 讲义文件若比缓存更新，则必须重新生成（避免 handout 覆盖写同名文件时永远 cache_hit）
             if os.path.exists(handout_path):
@@ -1009,8 +1041,16 @@ def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
             pass
 
     # 读取讲义
-    with open(handout_path, "r", encoding="utf-8") as f:
-        handout = json.load(f)
+    try:
+        if resume_accepted and saved is not None:
+            handout = saved["handout"]
+        else:
+            with open(handout_path, "r", encoding="utf-8") as f:
+                handout = json.load(f)
+    except FileNotFoundError:
+        if saved is None or saved["request"]["handout_filename"] != os.path.basename(handout_path):
+            raise
+        handout = saved["handout"]
     if not isinstance(handout, dict):
         return {
             "success": False,
@@ -1028,6 +1068,11 @@ def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
         }
 
     disable_llm = str(os.getenv("ELITE_IDEAS_DISABLE_LLM", "")).strip() == "1"
+    job = checkpoint.begin(filename=os.path.basename(handout_path), handout=handout,
+        max_tokens=max_tokens, temperature=temperature, offline=disable_llm,
+        force_regen=force_regen, daily_brief_id=daily_brief_id, user_id=user_id) if checkpoint else None
+    if job:
+        disable_llm = job["request"]["offline"]
 
     elite_ideas_content = ""
     db_aligned_payload = {
@@ -1037,7 +1082,10 @@ def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
     }
     db_payload_error = None
 
-    if disable_llm:
+    if job and job.get("payload") is not None:
+        elite_ideas_content = job["text"] or ""
+        db_aligned_payload = job["payload"]
+    elif disable_llm:
         # 离线兜底：直接从讲义结构抽取两条
         db_aligned_payload = _offline_db_payload_from_handout(handout)
         cards = db_aligned_payload.get("elite_idea_cards", [])
@@ -1052,7 +1100,7 @@ def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
     else:
         # 提取 Elite Ideas（固定 2 条由 system prompt 约束）
         try:
-            elite_ideas_content = extract_elite_ideas(handout_text, max_tokens=max_tokens, temperature=temperature)
+            elite_ideas_content = job["text"] if job and job.get("text") is not None else extract_elite_ideas(handout_text, max_tokens=max_tokens, temperature=temperature)
         except Exception as e:
             return {
                 "success": False,
@@ -1063,6 +1111,10 @@ def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
                 "output_path": output_md_path,
             }
 
+        if job:
+            job["text"] = elite_ideas_content
+            checkpoint.save(job)  # Commit text before the second model call or any media work.
+
         # 生成数据库对齐结构（失败不影响主流程）
         try:
             db_aligned_payload = build_db_aligned_payload(elite_ideas_content)
@@ -1070,6 +1122,10 @@ def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
             db_payload_error = str(e)
 
     if save_to_file:
+        job["text"] = elite_ideas_content
+        if db_payload_error is None:
+            job["payload"] = db_aligned_payload
+        checkpoint.save(job)  # Private; incomplete results never enter presentation/history scans.
         # 文生图：为 2 条 Elite Ideas 生成配图（失败不阻断）
         try:
             cards = db_aligned_payload.get("elite_idea_cards", []) if isinstance(db_aligned_payload, dict) else []
@@ -1078,6 +1134,8 @@ def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
         except Exception:
             pass
 
+        checkpoint.save(job)
+
         # 文生图：为每条 case 生成配图（失败不阻断）
         try:
             cases = db_aligned_payload.get("elite_idea_cases", []) if isinstance(db_aligned_payload, dict) else []
@@ -1085,6 +1143,8 @@ def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
                 _maybe_generate_images_for_cases(base_name=base_name, cases=cases)
         except Exception:
             pass
+
+        checkpoint.save(job)
 
         # search_and_generate：为每条 case 生成扩写/压缩等结果（失败不阻断）
         try:
@@ -1137,8 +1197,11 @@ def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
 
                             memo[concept] = result
                             c["search_and_generate"] = result
+                            checkpoint.save(job)
         except Exception:
             pass
+
+        checkpoint.save(job)
 
         os.makedirs(output_dir, exist_ok=True)
         try:
@@ -1165,6 +1228,16 @@ def _process_handout_to_elite_ideas(*, handout_path, max_tokens, temperature,
                 "output_path": output_md_path,
                 "elapsed_time": round(time.time() - start_time, 2),
             }
+        cases = db_aligned_payload.get("elite_idea_cases", [])
+        media_ready = not _should_generate_elite_ideas_images() or all(
+            isinstance(case, dict) and isinstance(case.get("image_path"), str) and
+            os.path.isfile(os.path.join(PROJECT_ROOT, case["image_path"].replace("/", os.sep)))
+            for case in cases)
+        job["complete"] = db_payload_error is None and len(db_aligned_payload.get("elite_idea_cards", [])) >= 2 and media_ready
+        try:
+            checkpoint.save(job)
+        except OSError:
+            pass  # The final primary archive is already committed; recovery can finish its marker.
 
     return {
         "success": True,

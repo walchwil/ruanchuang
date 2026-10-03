@@ -50,6 +50,7 @@ class PdfJobsCheck(unittest.TestCase):
             replay_owned_files=lambda *args: None, replay_link_archives=lambda *args: None,
             replay_photo_archives=lambda *args: None, replay_legacy_archives=lambda *args: None,
             replay_card_reflections=lambda *args: None, _update_briefing_via_llm=lambda *args: None,
+            pending_elite_generations=lambda *args: [],
             generate_prompt_questions=lambda *args: None, _elite_ideas_image_data_url=lambda *args: "",
             _elite_ideas_image_url=lambda *args: "", try_deliver_pdf_tree=lambda *args: False, replay_pdf_history=lambda *args: None)
         names = {"JobCreateResp", "JobStatusResp", "create_pdf_job", "get_pdf_job", "get_pdf_job_result", "_run_knowledge_tree_job"}

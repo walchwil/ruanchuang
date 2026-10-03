@@ -3,6 +3,7 @@ import ast
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
+import hashlib
 import os
 from pathlib import Path
 import sys
@@ -20,6 +21,7 @@ from fastapi import FastAPI, BackgroundTasks, Form, HTTPException, Response
 from trusted_client import TestClient
 from run.services.elite_history import owned_filename
 from run.services.elite_ideas_persistence import _atomic_write_json
+from run.services.elite_generation import EliteGenerationCheckpoint, pending_elite_generations, resume_elite_generation
 from run.services.sparky_history import _generation_lock, _archive_lock
 from skill.briefing_storage import atomic_write_text
 
@@ -30,7 +32,8 @@ def generator_namespace(directory, extract):
     source = ast.parse((ROOT / "skill/elite_ideas_extractor.py").read_text(encoding="utf-8"))
     namespace = dict(os=os, time=time, json=json, Path=Path, HANDOUT_DIR=str(directory),
         PROJECT_ROOT=str(directory), ELITE_IDEAS_OUTPUT_DIR=str(directory),
-        _generation_lock=_generation_lock, _archive_lock=_archive_lock,
+        _generation_lock=_generation_lock, _archive_lock=_archive_lock, EliteGenerationCheckpoint=EliteGenerationCheckpoint,
+        owned_filename=owned_filename,
         _atomic_write_json=_atomic_write_json, atomic_write_text=atomic_write_text,
         extract_elite_ideas=extract, build_db_aligned_payload=lambda text: {
             "elite_idea_cards": [{"card_index": i, "meta_idea_name": text} for i in range(2)],
@@ -200,6 +203,133 @@ class EliteConcurrencyCheck(unittest.TestCase):
         results = [json.loads((self.directory / (identity + ".result")).read_text()) for identity in ("first", "retry")]
         self.assertEqual([result["stage"] for result in results], ["generated", "cache_hit"])
 
+    def test_killed_worker_resumes_committed_text_and_payload_without_source_export(self):
+        for stage in ("structure", "media"):
+            with self.subTest(stage=stage):
+                output = self.directory / "user1_first_elite_ideas_db.json"
+                checkpoint = EliteGenerationCheckpoint(output)
+                # Separate accepted inputs for each interruption stage.
+                (self.directory / "user1_first_handout.json").write_text('{"meta": {"title": "Original lecture"}}', encoding="utf-8")
+                for path in (output, checkpoint.path, self.directory / "crash.ready"):
+                    path.unlink(missing_ok=True)
+                process = subprocess.Popen([sys.executable, __file__, "--crash-worker", str(self.directory), stage],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    deadline = time.monotonic() + 8
+                    while not (self.directory / "crash.ready").exists():
+                        if process.poll() is not None: self.fail("Crash worker exited before interruption")
+                        if time.monotonic() > deadline: self.fail("Crash worker did not reach checkpoint")
+                        time.sleep(.025)
+                    self.assertFalse(output.exists())
+                    state = checkpoint.read()
+                    self.assertEqual(state["text"], "Durable original model output")
+                    self.assertEqual(state["payload"] is not None, stage == "media")
+                finally:
+                    process.kill()
+                    process.communicate(timeout=5)
+                # There is no old process memory or processing export to fall back to.
+                if stage == "structure":
+                    (self.directory / "user1_first_handout.json").unlink()
+                else:
+                    (self.directory / "user1_first_handout.json").write_text('{"meta": {"title": "Changed processing export"}}', encoding="utf-8")
+                def forbidden(*args, **kwargs): raise AssertionError("Primary model was called again")
+                namespace = generator_namespace(self.directory, forbidden)
+                if stage == "media": namespace["build_db_aligned_payload"] = forbidden
+                pending = pending_elite_generations(self.directory)
+                self.assertEqual(pending, [checkpoint.path.name])
+                restored = resume_elite_generation(pending[0], self.directory, namespace["process_handout_to_elite_ideas"])
+                self.assertTrue(restored["success"], restored)
+                self.assertEqual(restored["elite_ideas"], "Durable original model output")
+                self.assertTrue(checkpoint.read()["complete"])
+                self.assertEqual(checkpoint.read()["handout"]["meta"]["title"], "Original lecture")
+                self.assertEqual(pending_elite_generations(self.directory), [])
+                self.assertEqual(len(json.loads(output.read_text(encoding="utf-8"))["elite_idea_cards"]), 2)
+
+    def test_corrupt_checkpoint_is_retained_and_replay_rotates_valid_requests(self):
+        generate = generator_namespace(self.directory, lambda *args, **kwargs: "original")["process_handout_to_elite_ideas"]
+        result = generate(handout_filename="user1_first_handout.json", output_dir=str(self.directory))
+        checkpoint = EliteGenerationCheckpoint(result["output_json_path"])
+        state = checkpoint.read()
+        state["payload"]["elite_idea_cards"][0]["meta_idea_name"] = "damaged"
+        checkpoint.path.write_text(json.dumps(state), encoding="utf-8")
+        damaged = checkpoint.path.read_bytes()
+        with self.assertRaises(ValueError):
+            generate(handout_filename="user1_first_handout.json", output_dir=str(self.directory))
+        self.assertEqual(checkpoint.path.read_bytes(), damaged)
+        self.assertEqual(pending_elite_generations(self.directory), [])
+        for index in range(5):
+            job = EliteGenerationCheckpoint(self.directory / f"user2_job{index}_elite_ideas_db.json")
+            job.begin(filename=f"user2_job{index}_handout.json", handout={"meta": {"title": "accepted"}},
+                max_tokens=4096, temperature=.7, offline=False, force_regen=False, daily_brief_id=None, user_id=2)
+        admitted = set()
+        for _ in range(3): admitted.update(pending_elite_generations(self.directory)[:2])
+        self.assertEqual(len(admitted), 5)
+        self.assertEqual(checkpoint.path.read_bytes(), damaged)
+
+    def test_ownerless_or_altered_requests_do_not_gain_account_history(self):
+        job = EliteGenerationCheckpoint(self.directory / "user1_first_elite_ideas_db.json")
+        state = job.begin(filename="user1_first_handout.json", handout={"meta": {"title": "unowned"}},
+            max_tokens=4096, temperature=.7, offline=False, force_regen=False, daily_brief_id=None)
+        self.assertEqual(pending_elite_generations(self.directory), [])
+        with self.assertRaises(ValueError): resume_elite_generation(job.path.name, self.directory, lambda **kwargs: self.fail("Unowned job generated"))
+        state["request"]["user_id"] = 1
+        job.path.write_text(json.dumps(state), encoding="utf-8")
+        with self.assertRaises(ValueError): job.read()
+        self.assertEqual(pending_elite_generations(self.directory), [])
+        # Even a checksum-consistent request cannot attribute user1's document to user2.
+        state["request"]["user_id"] = 2
+        job.save(state)
+        with self.assertRaises(ValueError): job.read()
+
+    def test_missing_case_media_remains_pending_without_repeating_models(self):
+        calls = []
+        namespace = generator_namespace(self.directory, lambda *args, **kwargs: calls.append("model") or "original")
+        builder = namespace["build_db_aligned_payload"]
+        def payload(text):
+            result = builder(text)
+            result["elite_idea_cases"] = [{"card_index": 0, "case_title": "original case"}]
+            return result
+        namespace["build_db_aligned_payload"] = payload
+        namespace["_should_generate_elite_ideas_images"] = lambda: True
+        generate = namespace["process_handout_to_elite_ideas"]
+        result = generate(handout_filename="user1_first_handout.json", output_dir=str(self.directory), user_id=1)
+        self.assertTrue(result["success"])
+        pending = pending_elite_generations(self.directory)
+        self.assertEqual(len(pending), 1)
+        def repaired(**kwargs):
+            image = self.directory / "case.png"
+            from PIL import Image
+            Image.new("RGB", (2, 2), "blue").save(image)
+            for case in kwargs["cases"]: case["image_path"] = str(image)
+        namespace["_maybe_generate_images_for_cases"] = repaired
+        self.assertTrue(resume_elite_generation(pending[0], self.directory, generate)["success"])
+        self.assertEqual(pending_elite_generations(self.directory), [])
+        self.assertEqual(calls, ["model"])
+
+    def test_actual_card_image_helper_repairs_missing_file_then_reuses_it(self):
+        from io import BytesIO
+        from PIL import Image
+        stream = BytesIO()
+        Image.new("RGB", (2, 2), "blue").save(stream, format="PNG")
+        calls = []
+        def image(**kwargs):
+            calls.append(kwargs)
+            return stream.getvalue(), "image/png"
+        namespace = dict(os=os, hashlib=hashlib, PROJECT_ROOT=str(self.directory), ELITE_IDEAS_IMAGE_DIR=str(self.directory),
+            _should_generate_elite_ideas_images=lambda: True, _parse_target_size=lambda *args, **kwargs: (2, 2),
+            _safe_image_basename=lambda name: name, _generate_elite_idea_image=image,
+            _resize_cover_center_png=lambda body, **kwargs: body, _mime_to_ext=lambda mime: ".png")
+        source = ast.parse((ROOT / "skill/elite_ideas_extractor.py").read_text(encoding="utf-8"))
+        exec(compile(ast.Module(body=[node for node in source.body if getattr(node, "name", None) == "_maybe_generate_images_for_cards"],
+            type_ignores=[]), str(ROOT / "skill/elite_ideas_extractor.py"), "exec"), namespace)
+        cards = [{"meta_idea_name": "original idea", "image_path": "missing.png"}]
+        generate = namespace["_maybe_generate_images_for_cards"]
+        generate(base_name="user1_first", cards=cards)
+        self.assertEqual(len(calls), 1)
+        with Image.open(self.directory / cards[0]["image_path"]) as decoded: self.assertEqual(decoded.size, (2, 2))
+        generate(base_name="user1_first", cards=cards)
+        self.assertEqual(len(calls), 1)
+
 
 def worker(directory, identity):
     directory = Path(directory)
@@ -218,6 +348,18 @@ def worker(directory, identity):
     (directory / (identity + ".result")).write_text(json.dumps(result))
 
 
+def crash_worker(directory, stage):
+    directory = Path(directory)
+    os.environ.update(ELITE_IDEAS_DISABLE_SG="1", ELITE_IDEAS_DISABLE_LLM="0")
+    namespace = generator_namespace(directory, lambda *args, **kwargs: "Durable original model output")
+    def interrupted(*args, **kwargs):
+        (directory / "crash.ready").touch()
+        while True: time.sleep(.1)
+    namespace["build_db_aligned_payload" if stage == "structure" else "_maybe_generate_images_for_cards"] = interrupted
+    namespace["process_handout_to_elite_ideas"](handout_filename="user1_first_handout.json", output_dir=str(directory), user_id=1)
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--worker": worker(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) == 4 and sys.argv[1] == "--crash-worker": crash_worker(sys.argv[2], sys.argv[3])
     else: unittest.main()

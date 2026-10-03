@@ -111,6 +111,7 @@ from run.services.elite_ideas_persistence import (
     _try_persist_elite_ideas_file_to_learning_db,
 )
 from run.services.elite_history import owned_filename, scope_payload, persist_owned_file, replay_owned_files
+from run.services.elite_generation import pending_elite_generations, resume_elite_generation
 from run.services.legacy_archives import replay_legacy_archives
 from run.services.card_reflections import replay_card_reflections
 from run.services.sparky_history import generate_owned_link, try_persist_link_archive, replay_link_archives
@@ -243,6 +244,14 @@ def _persist_owned_elite_file(path: str, user_id: int) -> None:
         print("[elite_history] retained pending archive", os.path.basename(path), type(error).__name__)
 
 
+def _run_elite_generation_job(filename):
+    result = resume_elite_generation(filename, ELITE_IDEAS_DIR, process_handout_to_elite_ideas)
+    if not isinstance(result, dict) or not result.get("success"):
+        raise RuntimeError("Elite generation remains pending")
+    owner = result["accepted_user_id"]
+    _persist_owned_elite_file(result["output_json_path"], owner)
+
+
 @app.on_event("startup")
 async def _start_elite_history_replay():
     pdf_tasks = {}
@@ -269,9 +278,10 @@ async def _start_elite_history_replay():
                 pending = [("tree", job_id) for job_id in await asyncio.to_thread(PDF_JOBS.pending_ids)]
                 pending += [("handout", job_id) for job_id in await asyncio.to_thread(PDF_DERIVATIVES.inputs.pending_ids)]
                 pending += [("brief", job_id) for job_id in await asyncio.to_thread(PDF_DERIVATIVES.pending_briefs)]
+                pending += [("elite", filename) for filename in await asyncio.to_thread(pending_elite_generations, ELITE_IDEAS_DIR)]
                 # Rotate priorities so a sustained tree backlog cannot starve accepted derivatives.
-                kinds = ("tree", "handout", "brief")
-                priorities = kinds[recovery_round % 3:] + kinds[:recovery_round % 3]
+                kinds = ("tree", "handout", "brief", "elite")
+                priorities = kinds[recovery_round % len(kinds):] + kinds[:recovery_round % len(kinds)]
                 recovery_round += 1
                 for kind, job_id in sorted(pending, key=lambda item: priorities.index(item[0])):
                     if kind == "tree":
@@ -280,7 +290,8 @@ async def _start_elite_history_replay():
                         continue
                     key = (kind, job_id)
                     if key not in derivative_tasks and len(pdf_tasks) + len(derivative_tasks) < 2:
-                        run_job = _run_handout_job if kind == "handout" else _run_pdf_brief_job
+                        run_job = (_run_handout_job if kind == "handout" else
+                                   _run_pdf_brief_job if kind == "brief" else _run_elite_generation_job)
                         derivative_tasks[key] = asyncio.create_task(asyncio.to_thread(run_job, job_id))
                 results = await asyncio.gather(
                     asyncio.to_thread(replay_owned_files, ELITE_IDEAS_DIR, _elite_ideas_image_data_url, _elite_ideas_image_url),
@@ -533,6 +544,7 @@ async def extract_elite_ideas(
             save_to_file=True,
             force_regen=force_regen,
             daily_brief_id=daily_brief_id,
+            user_id=user_id,
         )
         if not isinstance(result, dict) or not result.get("success"):
             raise HTTPException(status_code=500, detail=str(result.get("error", "Elite Ideas 生成失败")))
