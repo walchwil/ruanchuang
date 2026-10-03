@@ -78,8 +78,9 @@ def share_node_clears(store, scopes, node_id):
         path = store._chat_visibility_path(scope, node_id).parent / "clears"
         for receipt_path in path.glob("*.json"):
             body = json.loads(receipt_path.read_text(encoding="utf-8"))
-            if body.get("scope") != scope or body.get("node_id") != node_id or receipt_path.stem != _hash(body.get("clear_id")):
+            if body.get("scope") != scope or not isinstance(body.get("node_id"), str) or not body["node_id"] or receipt_path.stem != _hash(body.get("clear_id")):
                 raise ValueError("Invalid linked node clear receipt")
+            if body["node_id"] != node_id: continue
             for member in scopes:
                 target = store._chat_visibility_path(member, node_id).parent / "clears" / receipt_path.name
                 if target.exists() and json.loads(target.read_text(encoding="utf-8")) != {**body, "scope": member}:

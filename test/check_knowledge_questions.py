@@ -251,6 +251,14 @@ class KnowledgeQuestionCheck(unittest.TestCase):
             clean.hide_chat(**canonical, node_id="current", clear_id="hide-original", request_ids=["before-map-upload"])
             self.assertEqual([row["requestId"] for row in clean.chat_history(**canonical, node_id="current", restore_sql=True)["items"]], ["after-map-upload"])
             self.assertEqual([row["requestId"] for row in clean.chat_history(**local, node_id="current", restore_sql=True)["items"]], ["after-map-upload"])
+            other_node = self.store.accept(self.request("another-node-question", node_id="other-node", **canonical))
+            self.store.run(other_node, self.answer)
+            self.assertTrue(self.store.deliver(other_node))
+            # Clear receipts share a scope directory: an unrelated node's valid receipt must not poison reads.
+            self.assertEqual([row["requestId"] for row in clean.chat_history(**canonical, node_id="other-node", restore_sql=True)["items"]], ["another-node-question"])
+            clean.hide_chat(**local, node_id="other-node", clear_id="hide-other-node", request_ids=["another-node-question"])
+            self.assertEqual(clean.chat_history(**canonical, node_id="other-node", restore_sql=True)["items"], [])
+            self.assertEqual([row["requestId"] for row in clean.chat_history(**canonical, node_id="current", restore_sql=True)["items"]], ["after-map-upload"])
             earlier = self.store.accept(self.request("earlier-linked-pending", query="earlier linked", **local))
             later = self.store.accept(self.request("later-linked-pending", query="later linked", **canonical))
             calls = []
