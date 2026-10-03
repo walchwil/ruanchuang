@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 import uuid
 
 from run.services.elite_ideas_persistence import _atomic_write_json
@@ -16,6 +17,17 @@ from run.services.storage_capacity import require_space
 
 class PdfJobConflict(ValueError):
     pass
+
+
+def _read_job_json(path):
+    # Windows may briefly deny opening a destination while an atomic replacement completes.
+    for attempt in range(3):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            if os.name != "nt" or attempt == 2:
+                raise
+            time.sleep(.01)
 
 
 class PdfJobStore:
@@ -29,7 +41,7 @@ class PdfJobStore:
 
     def _request(self, job_id, user_id=None, *, internal=False):
         path = self._path(job_id)
-        request = json.loads((path / "request.json").read_text(encoding="utf-8"))
+        request = _read_job_json(path / "request.json")
         if request["job_id"] != job_id or not re.fullmatch(r"[a-f0-9]{64}", request["sha256"]):
             raise ValueError("Invalid PDF job request")
         owner, identity = request["user_id"], request["request_id"]
@@ -130,7 +142,7 @@ class PdfJobStore:
 
     @staticmethod
     def _result(path, request):
-        result = json.loads((path / "result.json").read_text(encoding="utf-8"))
+        result = _read_job_json(path / "result.json")
         if result.get("job_id") != request["job_id"] or result.get("sha256") != request["sha256"] or not isinstance(result.get("tree"), dict):
             raise ValueError("Invalid persisted PDF result; retained for repair")
         return result["tree"]
@@ -140,7 +152,7 @@ class PdfJobStore:
         if (path / "result.json").exists():
             self._result(path, request)  # A result commit survives interruption before the state commit.
             return {"status": "done", "progress": 1.0, "error": None}
-        return json.loads((path / "state.json").read_text(encoding="utf-8"))
+        return _read_job_json(path / "state.json")
 
     def result(self, job_id, user_id=None):
         path, request = self._request(job_id, user_id)

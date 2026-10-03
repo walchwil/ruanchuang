@@ -48,7 +48,9 @@ class PdfJobsCheck(unittest.TestCase):
             _build_daily_brief_create_payload=lambda body: body, handout_to_markdown=lambda body: "",
             project_root=str(self.directory), ELITE_IDEAS_DIR=str(self.directory),
             replay_owned_files=lambda *args: None, replay_link_archives=lambda *args: None,
-            replay_photo_archives=lambda *args: None, _elite_ideas_image_data_url=lambda *args: "",
+            replay_photo_archives=lambda *args: None, replay_legacy_archives=lambda *args: None,
+            replay_card_reflections=lambda *args: None, _update_briefing_via_llm=lambda *args: None,
+            generate_prompt_questions=lambda *args: None, _elite_ideas_image_data_url=lambda *args: "",
             _elite_ideas_image_url=lambda *args: "", try_deliver_pdf_tree=lambda *args: False, replay_pdf_history=lambda *args: None)
         names = {"JobCreateResp", "JobStatusResp", "create_pdf_job", "get_pdf_job", "get_pdf_job_result", "_run_knowledge_tree_job"}
         if startup:
@@ -130,6 +132,29 @@ class PdfJobsCheck(unittest.TestCase):
             self.assertEqual(client.get(f"/v1/pdf/jobs/{queued}/result", params={"user_id": 7}).status_code, 200)
             self.assertEqual(self.store.status(inflight, 8)["status"], "done")
         self.assertEqual(self.store.pending_ids(), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows replacement sharing behavior")
+    def test_status_retries_transient_windows_sharing_error_but_reports_damaged_or_denied_files(self):
+        job = self.store.submit(io.BytesIO(b"pdf"), "u.pdf", 7, "sharing")
+        self.store.run(job, self.generator)
+        result_path = self.store._path(job) / "result.json"
+        read = Path.read_text
+        attempts = []
+        def transient(path, *args, **kwargs):
+            if path == result_path:
+                attempts.append(path)
+                if len(attempts) == 1: raise PermissionError("atomic replacement in progress")
+            return read(path, *args, **kwargs)
+        with patch.object(Path, "read_text", transient):
+            self.assertEqual(self.store.status(job, 7)["status"], "done")
+        self.assertEqual(len(attempts), 2)
+        def denied(path, *args, **kwargs):
+            if path == result_path: raise PermissionError("persistent denial")
+            return read(path, *args, **kwargs)
+        with patch.object(Path, "read_text", denied), self.assertRaises(PermissionError):
+            self.store.status(job, 7)
+        result_path.write_text('{"broken":', encoding="utf-8")
+        with self.assertRaises(ValueError): self.store.status(job, 7)
 
     def test_result_commit_before_state_commit_restores_without_repeating_the_model(self):
         job = self.store.submit(io.BytesIO(b"pdf"), "u.pdf", 7, "receipt")
