@@ -12,6 +12,32 @@ from api_schemas import KnowledgeTreeQuestionCreate, KnowledgeTreeQuestionRespon
 
 router = APIRouter()
 
+
+def _archive_origin(payload):
+    original = payload.archive_request
+    client_id = payload.archive_client_request_id
+    if original is None and client_id is None: return None
+    if original is None or client_id is None or payload.client_request_id is None:
+        raise HTTPException(400, "Incomplete original question identity")
+    scope = {key: original.get(key) for key in ("user_id", "tree_id", "map_id", "session_id")}
+    if type(scope["user_id"]) is not int or scope["user_id"] <= 0 or not isinstance(scope["session_id"], str) or not scope["session_id"] or (scope["map_id"] is not None and (type(scope["map_id"]) is not int or scope["map_id"] <= 0)):
+        raise HTTPException(400, "Invalid original question scope")
+    digest = lambda value: hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    identity = digest(scope) + "." + digest([scope, client_id])
+    scoped = "kt1_" + hashlib.sha256(json.dumps([scope["user_id"], str(scope["tree_id"] or "").strip(), scope["map_id"], scope["session_id"]],
+        ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    path = original.get("node_path")
+    path = " > ".join(path) if isinstance(path, list) and all(isinstance(part, str) for part in path) else path
+    if digest(identity) != payload.client_request_id or scoped != payload.session_id or path != payload.node_path or any(
+        original.get(key) != getattr(payload, key) for key in ("user_id", "tree_id", "node_id", "node_title", "source", "query")):
+        raise HTTPException(409, "Original question does not match its SQL receipt")
+    return original
+
+
+def _receipt_payload(receipt):
+    return {"client_request_id": receipt.client_request_id, "request_version": 1,
+        "archive_client_request_id": receipt.archive_client_request_id, "archive_request": receipt.archive_request}
+
 def _session_payload(session: KnowledgeTreeSession) -> dict:
     return {
         "id": session.id,
@@ -145,10 +171,10 @@ def archive_questions(session_id: str, user_id: int = Query(..., ge=1), tree_id:
     if session.cleared_at is not None:
         rows = rows.filter(KnowledgeTreeQuestion.created_at > session.cleared_at)
     rows = rows.order_by(KnowledgeTreeQuestion.id).limit(limit).all()
-    receipts = {receipt.question_id: receipt.client_request_id for receipt in
+    receipts = {receipt.question_id: receipt for receipt in
         db.query(KnowledgeTreeQuestionRequest).filter(KnowledgeTreeQuestionRequest.user_id == user_id,
             KnowledgeTreeQuestionRequest.question_id.in_([item.id for item in rows])).all()}
-    return {"version": 1, "items": [{**_question_payload(item), "client_request_id": receipts.get(item.id)} for item in rows],
+    return {"version": 1, "items": [{**_question_payload(item), **(_receipt_payload(receipts[item.id]) if item.id in receipts else {"client_request_id": None})} for item in rows],
         "cleared_before": session.cleared_at.isoformat() if session.cleared_at else None}
 
 
@@ -203,19 +229,27 @@ def record_knowledge_tree_question(payload: KnowledgeTreeQuestionCreate, respons
 
 
 def _record_question_once(payload, db):
-    request_hash = hashlib.sha256(json.dumps(payload.model_dump(mode="json", exclude={"client_request_id"}),
+    original = _archive_origin(payload)
+    # Keep the old fact hash stable; verified origin metadata may enrich the same existing receipt.
+    request_hash = hashlib.sha256(json.dumps(payload.model_dump(mode="json", exclude={"client_request_id", "archive_client_request_id", "archive_request"}),
         ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     if payload.client_request_id is not None:
         if type(payload.user_id) is not int or payload.user_id <= 0 or db.get(UserInformation, payload.user_id) is None:
             raise HTTPException(400, "Stable question requests require a known account")
-        receipt = db.get(KnowledgeTreeQuestionRequest, (payload.user_id, payload.client_request_id))
+        receipt = db.get(KnowledgeTreeQuestionRequest, (payload.user_id, payload.client_request_id), with_for_update=True)
         if receipt is not None:
             if receipt.input_sha256 != request_hash:
                 raise HTTPException(409, "Question request identity reused for different input")
             question = db.get(KnowledgeTreeQuestion, receipt.question_id) if receipt.question_id else None
             if question is None:
                 raise HTTPException(410, "Question history was cleared", headers={"X-Knowledge-Question-Receipt": "1"})
-            return {**_question_payload(question), "client_request_id": payload.client_request_id, "request_version": 1}
+            if original is not None:
+                if (receipt.archive_request is not None or receipt.archive_client_request_id is not None) and (receipt.archive_request != original or receipt.archive_client_request_id != payload.archive_client_request_id):
+                    raise HTTPException(409, "Original question metadata is immutable")
+                receipt.archive_request = original
+                receipt.archive_client_request_id = payload.archive_client_request_id
+                db.commit()
+            return {**_question_payload(question), **_receipt_payload(receipt)}
     session = (
         db.query(KnowledgeTreeSession)
         .filter(KnowledgeTreeSession.session_id == payload.session_id)
@@ -273,8 +307,10 @@ def _record_question_once(payload, db):
     db.flush()
     if payload.client_request_id is not None:
         db.add(KnowledgeTreeQuestionRequest(user_id=payload.user_id, client_request_id=payload.client_request_id,
-            input_sha256=request_hash, session_key=payload.session_id, question_id=question.id))
+            input_sha256=request_hash, session_key=payload.session_id, question_id=question.id,
+            archive_request=original, archive_client_request_id=payload.archive_client_request_id))
     db.commit()
     db.refresh(question)
     return {**_question_payload(question), "client_request_id": payload.client_request_id,
-        "request_version": 1 if payload.client_request_id else None}
+        "request_version": 1 if payload.client_request_id else None,
+        "archive_request": original, "archive_client_request_id": payload.archive_client_request_id}

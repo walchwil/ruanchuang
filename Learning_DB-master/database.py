@@ -179,6 +179,8 @@ class KnowledgeTreeQuestionRequest(Base):
     session_key = Column(String(128), nullable=False)
     # No FK: a cleared question leaves a deletion receipt to reject late retries.
     question_id = Column(Integer, nullable=True)
+    archive_client_request_id = Column(String(64), nullable=True)
+    archive_request = Column(JSON, nullable=True)
     __table_args__ = (Index("idx_question_receipts_session_user", "session_key", "user_id"),)
 
 
@@ -521,6 +523,10 @@ def ensure_schema_compatibility() -> None:
         "knowledge_tree_questions": {
             "tree_id": "ALTER TABLE knowledge_tree_questions ADD COLUMN tree_id VARCHAR(128)",
             "source": "ALTER TABLE knowledge_tree_questions ADD COLUMN source VARCHAR(255)",
+        },
+        "knowledge_tree_question_requests": {
+            "archive_client_request_id": "ALTER TABLE knowledge_tree_question_requests ADD COLUMN archive_client_request_id VARCHAR(64)",
+            "archive_request": "ALTER TABLE knowledge_tree_question_requests ADD COLUMN archive_request JSON",
         },
     }
     statements = []

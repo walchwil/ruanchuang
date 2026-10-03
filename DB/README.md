@@ -165,3 +165,31 @@ Coil images, and real APK uninstall/reinstall recovery through production
 Context repositories passed. See test/verify_android_account_recovery.ps1.
 This does not restore the missing historical account registry or validate
 production databases, full UI, cloud generation or long-term storage curves.
+
+### Original question identities (2026-10-04)
+
+Deploy Learning_DB first: its additive migration adds nullable
+`archive_client_request_id` and JSON `archive_request` to
+`knowledge_tree_question_requests`. Then deploy the gateway. Original metadata
+must match the receipt hash, scoped SQL session, owner, tree and node input.
+It may enrich a legacy empty receipt; a saved original request cannot change.
+The existing question fact hash excludes these fields so old retries remain valid.
+Gateway delivery retires only after the server echoes the original metadata.
+
+SQL restoration uses the original request identity and retains complete file
+answers/analysis. Proven old duplicate imports are hidden with derived sidecars;
+their original bytes remain intact. Version 2 recovery cursors rescan if their
+request/result archives are missing. Whole-session clear cutoffs apply before
+duplicate detection. No model is invoked for this restoration.
+
+Nine isolated MySQL checks passed, including actual missing-column upgrades,
+origin JSON round-trip, legacy receipt enrichment, immutable metadata and scoped
+archive reads. SQLite question/recovery/authorization/scope checks: 17/4/12/7.
+The test MySQL runtime is stopped. This is backend evidence; Android evidence
+and artifact remain as recorded in the mobile status document.
+
+Legacy delivered files enrich SQL when explicitly delivered again; this phase
+does not backfill every historical archive automatically. Without original
+provenance, SQL-only recovery cannot invent the old mobile UUID or analysis.
+Local-tree to uploaded-tree session continuity still needs verified map receipt
+linking. Production deployment and original historical account recovery remain open.

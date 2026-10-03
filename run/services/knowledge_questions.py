@@ -164,17 +164,30 @@ class KnowledgeQuestionStore:
             if remote_cutoff and (not effective_cutoff or _time(remote_cutoff) > _time(effective_cutoff)):
                 effective_cutoff = remote_cutoff
         hidden = self._chat_hidden(scope, node_id)
+        from run.services.question_history import sql_copy_original
+        paths = [path for path in (self.directory / "jobs" / _hash(scope)).glob("*") if path.is_dir()]
+        identities = {path.parent.name + "." + path.name: path for path in paths}
+        candidates = {_hash(scope) + "." + _hash([scope, _hash(identity)]): identity for identity in identities}
+        copies = {}
+        for identity, path in identities.items():
+            if identity not in candidates and not (path / "sql_copy.json").exists(): continue
+            _, job = self._read(identity)
+            if job["request"].get("node_id") != node_id: continue
+            if effective_cutoff and _time(job["accepted_at"]) <= _time(effective_cutoff): continue
+            try: original = sql_copy_original(self, identity, job, candidates.get(identity))
+            except QuestionCleared: continue
+            if original: copies[identity] = original
+        display_hidden = hidden | {_hash(original) for copy, original in copies.items() if _hash(copy) in hidden}
         rows = []
         # ponytail: explicit history scans one scope's archives; use an indexed archive catalogue when history volume warrants it.
         # Immutable requests and atomic results allow reading without holding the classroom/model lock.
-        for path in (self.directory / "jobs" / _hash(scope)).glob("*"):
-            if not path.is_dir(): continue
+        for path in paths:
             identity = path.parent.name + "." + path.name
             _, job = self._read(identity)
             if self.scope(job["request"]) != scope: raise ValueError("History archive scope mismatch")
             if job["request"].get("node_id") != node_id: continue
             receipt = _hash(identity)
-            if receipt in hidden: continue
+            if receipt in display_hidden or identity in copies: continue
             order = (_time(job["accepted_at"]), receipt)
             if effective_cutoff and order[0] <= _time(effective_cutoff): continue
             if boundary and order >= boundary: continue
@@ -290,7 +303,8 @@ class KnowledgeQuestionStore:
             node_path=" > ".join(node_path) if isinstance(node_path, list) else node_path,
             rewritten_query=result.get("rewritten_query"), retrieved_node_ids=result.get("retrieved_node_ids", []),
             retrieval_latency_ms=result.get("retrieval_latency_ms"), accepted_at=job["accepted_at"])
-        if request.get("user_id") is not None: payload["client_request_id"] = _hash(identity)
+        if request.get("user_id") is not None:
+            payload.update(client_request_id=_hash(identity), archive_client_request_id=job["client_request_id"], archive_request=request)
         return payload
 
     def deliver(self, identity):
@@ -304,8 +318,9 @@ class KnowledgeQuestionStore:
                 receipt = json.loads((path / "delivery.json").read_text(encoding="utf-8"))
                 if receipt.get("version") != 1 or receipt.get("identity") != identity or receipt.get("input_sha256") != job["input_sha256"] or receipt.get("result_sha256") != _hash(self.result(identity)) or type(receipt.get("question_id")) is not int or receipt["question_id"] <= 0:
                     raise ValueError("Invalid question delivery receipt; retained")
-                self._pending_path(identity, "delivery_pending").unlink(missing_ok=True)
-                return True
+                if receipt.get("archive_origin_sha256") == _hash([job["client_request_id"], job["request"]]):
+                    self._pending_path(identity, "delivery_pending").unlink(missing_ok=True)
+                    return True
             payload = self.question(identity)
             if payload is None: return False
             if payload.get("user_id") is None: return False  # Never invent an owner for old/guest questions.
@@ -323,14 +338,15 @@ class KnowledgeQuestionStore:
             response.raise_for_status()
             row = response.json()
             keys = ("session_id", "user_id", "query", "answer", "tree_id", "node_id", "node_path", "node_title",
-                "source", "rewritten_query", "retrieved_node_ids", "retrieval_latency_ms", "client_request_id")
+                "source", "rewritten_query", "retrieved_node_ids", "retrieval_latency_ms", "client_request_id", "archive_client_request_id", "archive_request")
             if response.headers.get("X-Knowledge-Question-Receipt") != "1" or row.get("request_version") != 1 or any(row.get(key) != payload.get(key) for key in keys) or type(row.get("id")) is not int or row["id"] <= 0:
                 raise ValueError("Question history did not acknowledge its scope/body/request")
             if _time(row["created_at"]) != _time(job["accepted_at"]):
                 raise ValueError("Question history did not preserve acceptance time")
             self._check_clear(job)
             _atomic_write_json(str(path / "delivery.json"), {"version": 1, "identity": identity,
-                "input_sha256": job["input_sha256"], "result_sha256": _hash(self.result(identity)), "question_id": row["id"]})
+                "input_sha256": job["input_sha256"], "result_sha256": _hash(self.result(identity)), "question_id": row["id"],
+                "archive_origin_sha256": _hash([job["client_request_id"], job["request"]])})
             self._pending_path(identity, "delivery_pending").unlink(missing_ok=True)
             return True
 

@@ -84,6 +84,104 @@ class KnowledgeQuestionCheck(unittest.TestCase):
         return {"query": request["query"], "answer": "substitute answer", "learning_context": [], "qa_context": [],
             "retrieved_node_ids": [], "retrieval_latency_ms": 3, "rewritten_query": request["query"]}
 
+    def test_sql_history_reuses_original_receipt_and_clear_does_not_leave_duplicate(self):
+        request = self.request("original-mobile-question")
+        identity = self.store.accept(request)
+        self.store.run(identity, lambda payload: {**self.answer(payload), "learning_analysis": "original analysis"})
+        self.assertTrue(self.store.deliver(identity))
+        with patch("run.services.question_history.requests_session_for_url", self.transport):
+            page = self.store.chat_history("classroom", 1, "root", 10, "current", restore_sql=True)
+            self.assertEqual(len(page["items"]), 1)
+            self.assertEqual(page["items"][0]["requestId"], request["client_request_id"])
+            self.assertEqual(page["items"][0]["receiptId"], self.store.acknowledgement(identity)["receiptId"])
+            self.assertEqual(page["items"][0]["learningAnalysis"], "original analysis")
+            self.store.hide_chat("classroom", 1, "root", 10, "current", "clear-original", [request["client_request_id"]])
+            self.assertEqual(self.store.chat_history("classroom", 1, "root", 10, "current", restore_sql=True)["items"], [])
+
+    def test_sql_only_rebuild_preserves_original_request_receipt_and_replay_without_model(self):
+        from run.services.knowledge_questions import KnowledgeQuestionStore
+        request = self.request("recovered-original")
+        identity = self.store.accept(request)
+        self.store.run(identity, self.answer)
+        self.assertTrue(self.store.deliver(identity))
+        rebuilt = KnowledgeQuestionStore(self.folder / "fresh-archive")
+        with patch("run.services.question_history.requests_session_for_url", self.transport):
+            page = rebuilt.chat_history("classroom", 1, "root", 10, "current", restore_sql=True)
+            self.assertEqual(len(page["items"]), 1)
+            self.assertEqual(page["items"][0]["requestId"], request["client_request_id"])
+            self.assertEqual(page["items"][0]["receiptId"], self.store.acknowledgement(identity)["receiptId"])
+            self.assertEqual(rebuilt.accept(request), identity)
+            self.assertEqual(rebuilt.run(identity, lambda _: self.fail("SQL answer must not regenerate"))["answer"], "substitute answer")
+            self.assertTrue(rebuilt.deliver(identity))
+            # A cursor alone cannot acknowledge empty history after partial archive loss.
+            path, _ = rebuilt._read(identity)
+            (path / "result.json").unlink()
+            self.assertEqual(len(rebuilt.chat_history("classroom", 1, "root", 10, "current", restore_sql=True)["items"]), 1)
+            (path / "request.json").unlink()
+            self.assertEqual(len(rebuilt.chat_history("classroom", 1, "root", 10, "current", restore_sql=True)["items"]), 1)
+
+    def test_old_sql_copy_is_hidden_without_deleting_bytes_or_merging_distinct_same_text(self):
+        from run.services.knowledge_questions import _hash
+        from run.services.elite_ideas_persistence import _atomic_write_json
+        from run.services.question_history import _legacy_request
+        request = self.request("before-upgrade")
+        identity = self.store.accept(request)
+        self.store.run(identity, lambda payload: {**self.answer(payload), "learning_analysis": "keep analysis"})
+        self.store.deliver(identity)
+        original = self.store._read(identity)[1]
+        scope = self.store.scope(original["request"])
+        row = {**self.store.question(identity), "created_at": original["accepted_at"]}
+        copied_request = _legacy_request(scope, row, "current")
+        copy_identity = _hash(scope) + "." + _hash([scope, row["client_request_id"]])
+        copy_path = self.store.directory / "jobs" / _hash(scope) / copy_identity.split(".")[1]
+        copy_job = {"version": 1, "request": copied_request, "client_request_id": row["client_request_id"],
+            "accepted_at": original["accepted_at"], "input_sha256": _hash(copied_request)}
+        # An older worker can add its duplicate after the new SQL cursor has already advanced.
+        with patch("run.services.question_history.requests_session_for_url", self.transport):
+            self.assertEqual(len(self.store.chat_history("classroom", 1, "root", 10, "current", restore_sql=True)["items"]), 1)
+        result = {key: row.get(key) for key in ("query", "answer", "rewritten_query")}
+        _atomic_write_json(str(copy_path / "result.json"), {"version": 1, "input_sha256": copy_job["input_sha256"], "result_sha256": _hash(result), "result": result})
+        _atomic_write_json(str(copy_path / "request.json"), copy_job)
+        original_bytes = {name: (copy_path / name).read_bytes() for name in ("request.json", "result.json")}
+        another = self.store.accept(self.request("same-wording-distinct-input"))
+        self.store.run(another, self.answer)
+        self.store.deliver(another)
+        with patch("run.services.question_history.requests_session_for_url", self.transport):
+            page = self.store.chat_history("classroom", 1, "root", 10, "current", restore_sql=True)
+            self.assertEqual(len(page["items"]), 2)
+            self.assertEqual({item["requestId"] for item in page["items"]}, {"before-upgrade", "same-wording-distinct-input"})
+            self.assertEqual(next(item for item in page["items"] if item["requestId"] == "before-upgrade")["learningAnalysis"], "keep analysis")
+            for name, body in original_bytes.items(): self.assertEqual((copy_path / name).read_bytes(), body)
+            # A clear made by an old display using the copy's request ID must not resurrect its original.
+            self.store.hide_chat("classroom", 1, "root", 10, "current", "clear-old-original", [row["client_request_id"]])
+            self.assertEqual([item["requestId"] for item in self.store.chat_history("classroom", 1, "root", 10, "current", restore_sql=True)["items"]], ["same-wording-distinct-input"])
+            self.store.clear("classroom", 1, "root", 10)
+            self.assertEqual(self.store.chat_history("classroom", 1, "root", 10, "current")["items"], [])
+            self.assertEqual(self.store.chat_history("classroom", 1, "root", 10, "current", restore_sql=True)["items"], [])
+            for name, body in original_bytes.items(): self.assertEqual((copy_path / name).read_bytes(), body)
+
+    def test_original_metadata_rejects_wrong_account_scope_and_immutable_changes(self):
+        import copy
+        request = self.request("origin-validation")
+        identity = self.store.accept(request)
+        self.store.run(identity, self.answer)
+        payload = self.store.question(identity)
+        for changed in ("user_id", "map_id", "session_id", "node_id", "query"):
+            bad = copy.deepcopy(payload)
+            bad["archive_request"][changed] = 2 if changed in ("user_id", "map_id") else "wrong"
+            self.assertEqual(self.client.post("/api/v1/knowledge-tree/questions", json=bad).status_code, 409)
+        old = {key: value for key, value in payload.items() if not key.startswith("archive_")}
+        first = self.client.post("/api/v1/knowledge-tree/questions", json=old)
+        self.assertEqual(first.status_code, 200, first.text)
+        upgraded = self.client.post("/api/v1/knowledge-tree/questions", json=payload)
+        self.assertEqual(upgraded.status_code, 200, upgraded.text)
+        self.assertEqual(upgraded.json()["id"], first.json()["id"])
+        self.assertEqual(upgraded.json()["archive_client_request_id"], request["client_request_id"])
+        bad = copy.deepcopy(payload)
+        bad["archive_request"]["n_qa_results"] = 5
+        self.assertEqual(self.client.post("/api/v1/knowledge-tree/questions", json=bad).status_code, 409)
+        self.assertEqual(self.client.post("/api/v1/knowledge-tree/questions", json=old).json()["id"], first.json()["id"])
+
     def test_explicit_node_history_paginates_beyond_recent_window_and_validates_archives(self):
         expected = []
         for index in range(55):
@@ -232,6 +330,8 @@ class KnowledgeQuestionCheck(unittest.TestCase):
         history = trajectory.load_recent_questions("classroom", user_id=1, tree_id="root", map_id=10, store=rebuilt)
         self.assertEqual([row["query"] for row in history], ["after clear"])
         payload = self.store.question(new)
+        payload.pop("archive_request")
+        payload.pop("archive_client_request_id")
         payload.update(client_request_id="late-preclear", accepted_at=(_time(cutoff) - timedelta(microseconds=1)).isoformat())
         response = self.client.post("/api/v1/knowledge-tree/questions", json=payload)
         self.assertEqual(response.status_code, 410, response.text)
@@ -398,14 +498,17 @@ store.run(sys.argv[2],answer)
         from sqlalchemy.schema import CreateTable
         from sqlalchemy.dialects import mysql
         from sqlalchemy.orm import Session
-        # Real SQLite ALTER on a legacy copy without the two new columns.
+        # Real SQLite ALTER on a legacy copy missing both scope and original-request metadata.
         with engine.begin() as connection:
             connection.execute(text("ALTER TABLE knowledge_tree_sessions DROP COLUMN cleared_at"))
             connection.execute(text("ALTER TABLE knowledge_tree_questions DROP COLUMN source"))
+            connection.execute(text("ALTER TABLE knowledge_tree_question_requests DROP COLUMN archive_client_request_id"))
+            connection.execute(text("ALTER TABLE knowledge_tree_question_requests DROP COLUMN archive_request"))
         ensure_schema_compatibility()
         ensure_schema_compatibility()
         self.assertIn("cleared_at", {column["name"] for column in inspect(engine).get_columns("knowledge_tree_sessions")})
         self.assertIn("source", {column["name"] for column in inspect(engine).get_columns("knowledge_tree_questions")})
+        self.assertTrue({"archive_client_request_id", "archive_request"} <= {column["name"] for column in inspect(engine).get_columns("knowledge_tree_question_requests")})
         identity = self.store.accept(self.request())
         self.store.run(identity, self.answer)
         with patch.object(Session, "commit", side_effect=OSError("transaction commit failed")):

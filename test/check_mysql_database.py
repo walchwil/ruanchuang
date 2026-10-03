@@ -98,6 +98,45 @@ class MySQLCheck(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(self.client.post("/api/v1/knowledge-tree/questions", headers=self.headers, json=body).status_code, 410)
 
+    def test_mysql_original_question_upgrade_enrichment_and_immutable_archive(self):
+        import copy
+        from database import ensure_schema_compatibility
+        from sqlalchemy import inspect, text
+        from run.services.knowledge_questions import KnowledgeQuestionStore
+        # Upgrade an existing MySQL receipt table, preserving its old rows and hashes.
+        with self.engine.begin() as connection:
+            connection.execute(text("ALTER TABLE knowledge_tree_question_requests DROP COLUMN archive_client_request_id"))
+            connection.execute(text("ALTER TABLE knowledge_tree_question_requests DROP COLUMN archive_request"))
+        ensure_schema_compatibility()
+        ensure_schema_compatibility()
+        self.assertTrue({"archive_client_request_id", "archive_request"} <= {
+            column["name"] for column in inspect(self.engine).get_columns("knowledge_tree_question_requests")})
+        request = {"session_id": "mysql-origin-" + str(time.time_ns()), "user_id": 1, "tree_id": "课程根节点",
+            "map_id": 10, "node_id": "node", "node_title": "当前节点", "node_path": ["课堂", "当前节点"],
+            "source": "lesson.pdf", "query": "这个为什么？🧠", "save_analysis": False, "client_request_id": "mobile-original"}
+        store = KnowledgeQuestionStore(Path(self.files.name) / request["session_id"])
+        identity = store.accept(request)
+        store.run(identity, lambda value: {"query": value["query"], "answer": "原始完整回答", "retrieved_node_ids": []})
+        body = store.question(identity)
+        legacy = {key: value for key, value in body.items() if not key.startswith("archive_")}
+        first = self.client.post("/api/v1/knowledge-tree/questions", headers=self.headers, json=legacy)
+        self.assertEqual(first.status_code, 200, first.text)
+        enriched = self.client.post("/api/v1/knowledge-tree/questions", headers=self.headers, json=body)
+        self.assertEqual(enriched.status_code, 200, enriched.text)
+        self.assertEqual(enriched.json()["id"], first.json()["id"])
+        self.assertEqual(enriched.json()["archive_request"], body["archive_request"])
+        self.assertEqual(enriched.json()["archive_client_request_id"], "mobile-original")
+        changed = copy.deepcopy(body)
+        changed["archive_request"]["save_analysis"] = True
+        self.assertEqual(self.client.post("/api/v1/knowledge-tree/questions", headers=self.headers, json=changed).status_code, 409)
+        archive_path = f"/api/v1/knowledge-tree/sessions/{body['session_id']}/archive"
+        archive = self.client.get(archive_path, headers=self.headers, params={"user_id": 1, "tree_id": request["tree_id"], "node_id": "node"})
+        self.assertEqual(archive.status_code, 200, archive.text)
+        self.assertEqual(len(archive.json()["items"]), 1)
+        self.assertEqual(archive.json()["items"][0]["archive_request"], body["archive_request"])
+        self.assertEqual(self.client.post("/api/v1/knowledge-tree/questions", headers=self.headers, json=legacy).json()["id"], first.json()["id"])
+        self.assertEqual(self.client.get(archive_path, headers=self.headers, params={"user_id": 2, "tree_id": request["tree_id"], "node_id": "node"}).status_code, 403)
+
     def test_named_job_lock_excludes_another_connection_and_releases(self):
         from run.services.job_coordination import coordinate_job
         from unittest.mock import patch

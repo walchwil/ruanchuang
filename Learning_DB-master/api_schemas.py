@@ -1,6 +1,6 @@
 """HTTP contracts shared by the Learning API domain routers."""
 from pydantic import BaseModel, Field, field_validator
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 from datetime import date, datetime, timezone
 
 
@@ -227,6 +227,8 @@ class KnowledgeTreeQuestionCreate(BaseModel):
     source: Optional[str] = Field(None, max_length=255)
     client_request_id: Optional[str] = Field(None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     accepted_at: Optional[datetime] = None
+    archive_client_request_id: Optional[str] = Field(None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    archive_request: Optional[Dict[str, Any]] = None
 
     @field_validator("accepted_at")
     @classmethod
@@ -252,6 +254,8 @@ class KnowledgeTreeQuestionResponse(BaseModel):
     created_at: datetime
     client_request_id: Optional[str] = None
     request_version: Optional[int] = None
+    archive_client_request_id: Optional[str] = None
+    archive_request: Optional[Dict[str, Any]] = None
 
     class Config:
         from_attributes = True
