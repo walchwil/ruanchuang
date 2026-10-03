@@ -11,7 +11,7 @@
 | 职责拆分 | Learning API 8 个领域路由及独立 schema；网关知识树/简报/推荐/截图/活动路由、统一作业实例、Elite 展示服务 | 原路径/返回字段保留，已有生成/PDF/问答/索引回归通过 |
 
 Android APK SHA-256：
-`78F57D5D0AEB534B93CB61029C4A3CC37FCBADC48E58956D9AB294E279DBE4D4`（最新默认配置构建）。
+`D6B6AAE2A38F612572F0DFD7CDA8B0825D92393F833E7B17B0A9771604332609`（最新默认配置构建）。
 Room schema 仍为 16。构建为本机离线工具链；下载、MySQL 与缓存均在 D 盘。
 当前网关校验有效账号需要 Learning API 可用；故障返回可重试 503，待办仍保全。
 
@@ -365,3 +365,20 @@ Android 生产源码、Room 16 和 SQL schema 未改；120 项 JVM 沿用未变�
 第一次原生运行因测试 image_data 把生成器相对路径按工作目录解析，无法将真实图片写入 SQL，服务器恢复门禁失败；修正为按生成器项目根目录解析并限制在图片目录后，重跑通过。没有把失败运行算成成功证据。最终默认 APK 端点已恢复，SHA-256 仍为 78F57D5D0AEB534B93CB61029C4A3CC37FCBADC48E58956D9AB294E279DBE4D4；三项网络探测设置均恢复 null，18000/18001 无监听，临时模拟器已关闭。Android 生产代码、Room 16、SQL schema 未改；120 项 JVM 是未变测试的复用结果。本阶段数据/缓存/工具都在 D，无下载或云调用。
 
 图片文件成功发布且检查点提交成功后才能保证恢复复用；文件发布到检查点提交之间、尚未返回/提交的云调用及搜索仍可能重做。生产部署、原历史账号、远程存储/多主机、系统重启/真机换机、完整录音/照片/选择器流程、整 APP 容量与课堂召回/TTFT 仍未验收，完整目标保持 active。
+
+## 2026-10-04：照片实际 Android 重启、丢回执及重装恢复
+
+源码检查发现 PhotoRepository 的分析上传仍硬编码旧局域网网关；自定义部署地址时，请求不使用配置目标，旧地址也不会获得该配置下的账号凭据。已接入现有 BackendEndpoints.gateway，默认地址、请求字段及页面操作不变，未新增配置或依赖。同次扫描发现 PastContentPage 推荐请求也有旧硬编码地址，留待下一阶段结合该页面的账号状态审查处理。
+
+新增 PhotoRecoveryRuntimeTest 及 native_photo_routes.py，统一 runner 增加 -Workflow photo。真实文件/路由/归档、共享历史启动循环中的照片 outbox、隔离 Learning_DB、JWT/HTTP、SQL 原图和分析、Room、DataStore、WorkManager、Coil 执行；仅视觉分析返回固定内容，并实际用 Pillow 验证/解码收到的手机 PNG。与照片无关的恢复器使用空替身，地图索引不消费，不构成完整推理服务或模型质量验收。六次独立 instrumentation 均 OK (1 test)，脚本退出 0：
+
+- login：空安装真实 JWT 登录，网关启动一次。
+- offline：真实 Android 创建 4×4 PNG，调用现有 PhotoRepository.prepare，Room 与私有原件持久保存；实际联网约束任务 ENQUEUED、尝试 0。随后删除 cacheDir 中选择源，不能再借它恢复。
+- offline_restarted：脚本执行 adb reboot，BOOT_COUNT 实际增加；手机仍断网，原账号/任务 UUID/原图 SHA-256 与大小保持，WorkManager 仍 ENQUEUED、尝试 0。
+- interrupted：联网后实际 Worker 上传并提交 SQL 原图/分析，网关丢弃成功回执返回 503；Worker 真实进入重试，手机未误标分析/SQL 完成且继续保有唯一原件。
+- online：实际关闭手机网络并 force-stop、强杀/重启同目录网关，SQL 历史保留；恢复联网后原 WorkManager 任务完成，收到匹配凭据后才释放原件。两次 HTTP 上传、两次网关启动、视觉分析替身仅一次。
+- restore：实际卸载 App/测试包再安装，登录/token、Room、私有标记/原件为空。同账号重新登录，从 API 恢复照片日历/当日记录/原图/分析，原图字节 SHA-256 一致，Coil 禁用两层缓存后实际解码为 4×4。真实 SparkyLinkPage 点击 Image Context、日期长按打开预览，切账号后预览隐藏；另一账号的历史为空、SQL 图片与分析读取返回 404。预览文本出现不等于像素渲染证据，本阶段直接解码单独验证图片可用性。
+
+后端照片 5 项、截图 2 项通过；默认构建实际重新执行全部 120 JVM，零失败/错误/跳过，debug/instrumentation APK 编译成功。最新默认 APK SHA-256 为 D6B6AAE2A38F612572F0DFD7CDA8B0825D92393F833E7B17B0A9771604332609，默认三个端点恢复；三项网络探测设置恢复 null，18000/18001 无监听，临时模拟器关闭。Room 16、SQL schema、生产服务端代码未改，数据/日志/运行时均在 D，无下载、云调用、推送或部署。
+
+这证明已复制并提交本地意图的照片在 Android 重启后继续恢复，不覆盖复制/拍摄过程中强杀、真实外部 content-provider/选择器权限、真机换机或全 APP 容量曲线。未知旧归属保持原件且不认领；生产升级、原账号表、远程对象存储/多机与课堂召回/TTFT 仍未完成。完整目标继续 active。

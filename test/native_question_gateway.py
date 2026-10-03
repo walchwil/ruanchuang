@@ -13,7 +13,7 @@ workflow = sys.argv[2] if len(sys.argv) > 2 else "question"
 resume = "--resume" in sys.argv[3:]
 marker = directory / "native-fixture.json"
 proof = {"version": 1, "workflow": workflow}
-if workflow not in {"question", "pdf"} or directory.drive.upper() != "D:" or not directory.is_relative_to((ROOT / "data/test").resolve()):
+if workflow not in {"question", "pdf", "photo"} or directory.drive.upper() != "D:" or not directory.is_relative_to((ROOT / "data/test").resolve()):
     raise RuntimeError("Use a fresh gateway fixture under D: project test storage")
 if resume:
     if not marker.is_file() or json.loads(marker.read_text()) != proof: raise RuntimeError("Cannot resume an unproved native fixture")
@@ -97,12 +97,24 @@ async def lose_first_committed_answer(request: Request, call_next):
         if lose:
             async for _ in response.body_iterator: pass
             return JSONResponse({"detail": "Disposable fixture lost a committed handout receipt"}, status_code=503)
+    if workflow == "photo" and request.url.path == "/extract_screenshot_info" and response.status_code == 200:
+        with audit_lock:
+            audit["photo_requests"] += 1
+            lose = audit["lost_photo_receipts"] == 0
+            if lose: audit["lost_photo_receipts"] += 1
+            _atomic_write_json(str(directory / "audit.json"), audit)
+        if lose:
+            async for _ in response.body_iterator: pass
+            return JSONResponse({"detail": "Disposable fixture lost a committed photo receipt"}, status_code=503)
     return response
 
 
 if workflow == "pdf":
     from native_pdf_routes import attach_pdf_routes
     attach_pdf_routes(app, directory, audit, audit_lock)
+elif workflow == "photo":
+    from native_photo_routes import attach_photo_routes
+    attach_photo_routes(app, directory, audit, audit_lock)
 secure_routes(app, public={"/native/health", "/native/connectivity"}, gateway=True, principal_validator=validate_principal)
 app.add_event_handler("shutdown", close_principal_client)
 

@@ -396,3 +396,48 @@ Only published images whose checkpoint commits succeeded are guaranteed reusable
 An interrupted uncommitted cloud/media/search call can still repeat. These are
 isolated local recovery checks, not production deployment or cloud quality,
 remote storage, semantic recall, TTFT or full app capacity evidence.
+
+### Native photo queue, Android reboot and reinstall (2026-10-04)
+
+```powershell
+./test/verify_android_workflow_recovery.ps1 -Workflow photo
+```
+
+This uses a disposable emulator and fresh SQL/gateway fixtures on D, sharing
+the existing runner's cleanup. The photo uploader now uses BackendEndpoints.gateway
+instead of its hardcoded LAN address. The default address and product interaction
+stay the same; deployment overrides also receive the configured authentication.
+
+Six independent instrumentation phases passed: real JWT login; offline photo
+preparation to Room/private files; actual adb Android reboot with increased
+BOOT_COUNT and the same original hash/WorkManager UUID at zero attempts; committed
+SQL/analysis followed by a dropped gateway receipt and real Worker retry;
+actual app force-stop/gateway kill/restart and successful acknowledgement;
+real APK uninstall/reinstall and same-account recovery. The selector's temporary
+source was deleted before reboot, so recovery used the private original alone.
+That original was released only after matching SQL acknowledgement. Two HTTP
+requests across two gateway starts invoked the vision substitute once.
+
+The fixture executes the actual screenshot route, file orchestration, photo
+outbox and shared history startup loop. Only vision output is fixed; actual PNG
+verification, JWT/HTTP, SQL original/analysis storage, Room, WorkManager and Coil
+decoding run. After reinstall, calendar/date history, exact original SHA-256 and
+saved analysis recover; the actual Sparky page date selection/long-press preview
+opens and closes on account change, and the other account cannot read the image
+or analysis. Coil decoding is additionally verified directly with both caches
+disabled; preview text alone is not proof of rendered image pixels.
+
+Five photo backend and two screenshot checks passed. All 120 JVM checks executed
+again with zero failures/errors/skips, and both APKs compiled successfully.
+Default APK SHA-256 is
+`D6B6AAE2A38F612572F0DFD7CDA8B0825D92393F833E7B17B0A9771604332609`.
+Default endpoints and emulator probes were restored; fixture listeners and
+the disposable emulator were stopped. Room 16 and the SQL schema are unchanged.
+No downloads, cloud calls or production deployment occurred.
+
+This proves reboot recovery for an already privately copied photo, not interruption
+inside camera capture/copy, real content-provider permissions, original unknown
+historical ownership, true device change or whole-app capacity. Server originals
+and pending inputs are retained; remote multi-host storage and classroom metrics
+remain open. A separate hardcoded recommendation address found during the scan
+still needs its own request/presentation review.

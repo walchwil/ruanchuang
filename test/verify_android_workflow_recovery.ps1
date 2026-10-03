@@ -1,4 +1,4 @@
-param([string]$Serial = 'emulator-5554', [ValidateSet('question','pdf')][string]$Workflow = 'question')
+param([string]$Serial = 'emulator-5554', [ValidateSet('question','pdf','photo')][string]$Workflow = 'question')
 $ErrorActionPreference = 'Stop'
 $workspace = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if ((Split-Path -Qualifier $workspace) -ne 'D:' -or $Serial -notmatch '^emulator-\d+$') { throw 'Use a disposable emulator and D: storage' }
@@ -20,7 +20,11 @@ foreach ($port in 18000,18001) {
 }
 $directory = Join-Path $env:TEMP ('native-' + $Workflow + '-' + [Guid]::NewGuid().ToString('N'))
 $log = Join-Path $env:TEMP ('android-' + $Workflow + '-recovery.log')
-$testMethod = if ($Workflow -eq 'question') { 'com.example.help_stu_agent.QuestionRecoveryRuntimeTest#offlineQueueLinkedHistoryClearAndRealReinstall' } else { 'com.example.help_stu_agent.PdfRecoveryRuntimeTest#offlinePdfSurvivesProcessAndServerRestartAndReinstall' }
+$testMethod = switch ($Workflow) {
+    'question' { 'com.example.help_stu_agent.QuestionRecoveryRuntimeTest#offlineQueueLinkedHistoryClearAndRealReinstall' }
+    'pdf' { 'com.example.help_stu_agent.PdfRecoveryRuntimeTest#offlinePdfSurvivesProcessAndServerRestartAndReinstall' }
+    'photo' { 'com.example.help_stu_agent.PhotoRecoveryRuntimeTest#offlinePhotoSurvivesDeviceAndServerRestartAndReinstall' }
+}
 $helpers = @()
 $profileAttempted = $false
 $probeSettings = @{}
@@ -55,7 +59,7 @@ function Set-Network([bool]$Connected) {
 function Invoke-Phase([string]$Phase) {
     Write-Output "$Workflow acceptance: $Phase"
     $result = & $adb -s $Serial shell am instrument -w -r -e class $testMethod `
-        -e questionPhase $Phase -e pdfPhase $Phase com.example.help_stu_agent.test/androidx.test.runner.AndroidJUnitRunner
+        -e questionPhase $Phase -e pdfPhase $Phase -e photoPhase $Phase com.example.help_stu_agent.test/androidx.test.runner.AndroidJUnitRunner
     $runnerExit = $LASTEXITCODE
     $result | Tee-Object -FilePath $log -Append
     if ($runnerExit -ne 0 -or ($result -join "`n") -notmatch '(?m)^OK \(1 test\)\r?$') { throw "Native $Workflow phase $Phase failed; inspect $log" }
@@ -111,6 +115,19 @@ try {
     Invoke-Phase 'login'
     Set-Network $false
     Invoke-Phase 'offline'
+    if ($Workflow -eq 'photo') {
+        & $adb -s $Serial reboot
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot reboot the disposable Android emulator' }
+        $booted = $false
+        for ($attempt = 0; $attempt -lt 120; $attempt++) {
+            $boot = & $adb -s $Serial shell getprop sys.boot_completed 2>$null
+            if ($LASTEXITCODE -eq 0 -and ($boot -join '').Trim() -eq '1') { $booted = $true; break }
+            Start-Sleep -Seconds 1
+        }
+        if (-not $booted) { throw 'Disposable Android emulator did not finish reboot' }
+        Set-Network $false
+        Invoke-Phase 'offline_restarted'
+    }
     Set-Network $true
     if ($Workflow -eq 'question') {
         Invoke-Phase 'online'
@@ -118,7 +135,7 @@ try {
         Invoke-Phase 'offline_clear'
         Set-Network $true
         Invoke-Phase 'clear_online'
-    } else {
+    } elseif ($Workflow -eq 'pdf') {
         Invoke-Phase 'interrupted'
         & $adb -s $Serial shell am force-stop com.example.help_stu_agent
         if ($LASTEXITCODE -ne 0) { throw 'Cannot stop the isolated PDF app process' }
@@ -143,6 +160,19 @@ try {
         if ($recoveryAudit.pdf_calls.elite -ne 1 -or $recoveryAudit.elite_structure_calls -ne 1 -or $recoveryAudit.pdf_starts -ne 3) { throw 'Server repeated an already committed Elite model result' }
         if (@($recoveryAudit.elite_image_calls).Count -ne 6 -or @($recoveryAudit.elite_image_calls.prompt_sha256 | Select-Object -Unique).Count -ne 6) { throw 'Server regenerated a previously committed Elite image' }
         Write-Output 'Server checkpoint restored two SQL Elite ideas while Android was offline/stopped; no model regeneration'
+        Set-Network $true
+        Invoke-Phase 'online'
+    } else {
+        Invoke-Phase 'interrupted'
+        Set-Network $false
+        & $adb -s $Serial shell am force-stop com.example.help_stu_agent
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot stop the isolated photo app process' }
+        Stop-Helper $gatewayHelper
+        $gatewayHelper = Start-Helper $gatewayFixture $true
+        $fixtureHeaders = @{ 'X-Internal-Token' = 'native-acceptance-only-service-key' }
+        $history = Invoke-RestMethod 'http://127.0.0.1:18000/api/v1/photos?user_id=1' -Headers $fixtureHeaders -TimeoutSec 2
+        $recoveryAudit = Invoke-RestMethod 'http://127.0.0.1:18001/native/audit' -Headers $fixtureHeaders -TimeoutSec 2
+        if (@($history).Count -ne 1 -or @($recoveryAudit.photo_calls).Count -ne 1 -or $recoveryAudit.photo_starts -ne 2) { throw 'Photo history was lost or committed analysis repeated across gateway restart' }
         Set-Network $true
         Invoke-Phase 'online'
     }
