@@ -1,15 +1,27 @@
-from sqlalchemy import create_engine, Column, Integer, String, Date, DateTime, Enum, Text, ForeignKey, JSON, Boolean
-from sqlalchemy.dialects.mysql import TINYINT
+from sqlalchemy import create_engine, Column, Integer, String, Date, DateTime, Enum, Text, ForeignKey, JSON, Boolean, LargeBinary, Index, inspect, text
+from sqlalchemy.dialects.mysql import TINYINT, VARCHAR, LONGBLOB, LONGTEXT, DATETIME
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, relationship
 import os
+from datetime import datetime
 from dotenv import load_dotenv
 
 load_dotenv()  # 加载 .env 文件
 
-DATABASE_URL = os.getenv("DATABASE_URL", "mysql+pymysql://root:password@localhost:3306/Learning_DB")
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_configured_database_url = os.getenv("DATABASE_URL")
+if not _configured_database_url and os.getenv("ENVIRONMENT", "").lower() in {"docker", "production"}:
+    raise RuntimeError("DATABASE_URL must be configured in docker/production environments")
+DATABASE_URL = _configured_database_url or (
+    f"sqlite:///{os.path.join(PROJECT_ROOT, 'data', 'learning.db').replace(os.sep, '/')}"
+)
 
-engine = create_engine(DATABASE_URL)
+engine_kwargs = {"pool_pre_ping": True}
+if DATABASE_URL.startswith("sqlite"):
+    from sqlalchemy.pool import StaticPool
+
+    engine_kwargs.update(connect_args={"check_same_thread": False}, poolclass=StaticPool)
+engine = create_engine(DATABASE_URL, **engine_kwargs)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
@@ -43,8 +55,8 @@ class SourceDocument(Base):
     
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("user_information.id"))
-    file_name = Column(String(100))
-    file_path = Column(String(100))
+    file_name = Column(Text().with_variant(LONGTEXT(), "mysql"))
+    file_path = Column(Text().with_variant(LONGTEXT(), "mysql"))
     upload_date = Column(Date, nullable=False)
     processed_status = Column(Enum('Pending', 'Done', 'Failed'), nullable=False)
     
@@ -53,6 +65,14 @@ class SourceDocument(Base):
     knowledge_maps = relationship("KnowledgeMap", back_populates="source_document")
     map_interaction_logs = relationship("MapInteractionLog", back_populates="source_document")
     map_cognitive_snapshots = relationship("MapCognitiveSnapshot", back_populates="source_document")
+
+
+class SourceDocumentRequest(Base):
+    __tablename__ = "source_document_requests"
+    user_id = Column(Integer, ForeignKey("user_information.id"), primary_key=True)
+    client_request_id = Column(String(64).with_variant(VARCHAR(64, charset="utf8mb4", collation="utf8mb4_bin"), "mysql"), primary_key=True)
+    source_document_id = Column(Integer, ForeignKey("source_documents.id"), nullable=True)
+    input_sha256 = Column(String(64), nullable=False)
 
 # 每日简报表
 class DailyBrief(Base):
@@ -63,6 +83,7 @@ class DailyBrief(Base):
     posterior_insight = Column(String(100))
     key_concepts = Column(Text(100))
     created_at = Column(DateTime)
+    next_review_date = Column(Date)
     review_stage = Column(Integer)
     User_reflect = Column(Text(100))
     source_handouts = Column(String(100))
@@ -73,6 +94,86 @@ class DailyBrief(Base):
     user = relationship("UserInformation", back_populates="daily_briefs")
     elite_idea_cards = relationship("EliteIdeaCard", back_populates="daily_brief")
     scholar_notes = relationship("ScholarNote", back_populates="daily_brief")
+
+
+class DailyBriefRequest(Base):
+    __tablename__ = "daily_brief_requests"
+    user_id = Column(Integer, ForeignKey("user_information.id"), primary_key=True)
+    client_request_id = Column(String(64).with_variant(VARCHAR(64, charset="ascii", collation="ascii_bin"), "mysql"), primary_key=True)
+    daily_brief_id = Column(Integer, ForeignKey("daily_briefs.id"), nullable=True)
+    input_sha256 = Column(String(64), nullable=False)
+
+
+# 复习日志表（外部仓库补充的复习记录能力）
+class ReviewLog(Base):
+    __tablename__ = "review_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("user_information.id"))
+    brief_id = Column(Integer, ForeignKey("daily_briefs.id"))
+    review_at = Column(DateTime)
+    feynman_score = Column(Integer)
+
+    user = relationship("UserInformation")
+    daily_brief = relationship("DailyBrief")
+
+
+# 知识树问答会话（结构化轨迹元数据）
+class KnowledgeTreeSession(Base):
+    __tablename__ = "knowledge_tree_sessions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    session_id = Column(String(128), unique=True, nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("user_information.id"), nullable=True, index=True)
+    tree_id = Column(String(128), nullable=True, index=True)
+    source = Column(String(255), nullable=True)
+    current_node_id = Column(String(255), nullable=True, index=True)
+    current_node_path = Column(Text, nullable=True)
+    current_node_title = Column(String(255), nullable=True)
+    question_count = Column(Integer, nullable=False, default=0)
+    started_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    last_active_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    cleared_at = Column(DateTime().with_variant(DATETIME(fsp=6), "mysql"), nullable=True)
+
+    questions = relationship(
+        "KnowledgeTreeQuestion",
+        back_populates="session",
+        cascade="all, delete-orphan",
+    )
+
+
+# 知识树问答轨迹（问题、节点上下文和检索摘要）
+class KnowledgeTreeQuestion(Base):
+    __tablename__ = "knowledge_tree_questions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    session_id = Column(Integer, ForeignKey("knowledge_tree_sessions.id"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("user_information.id"), nullable=True, index=True)
+    turn_index = Column(Integer, nullable=False)
+    query = Column(Text, nullable=False)
+    rewritten_query = Column(Text, nullable=True)
+    tree_id = Column(String(128), nullable=True, index=True)
+    node_id = Column(String(255), nullable=True, index=True)
+    node_path = Column(Text, nullable=True)
+    node_title = Column(String(255), nullable=True)
+    retrieved_node_ids = Column(JSON, nullable=True)
+    retrieval_latency_ms = Column(Integer, nullable=True)
+    answer = Column(Text, nullable=True)
+    source = Column(String(255), nullable=True)
+    created_at = Column(DateTime().with_variant(DATETIME(fsp=6), "mysql"), nullable=False, default=datetime.utcnow)
+
+    session = relationship("KnowledgeTreeSession", back_populates="questions")
+
+
+class KnowledgeTreeQuestionRequest(Base):
+    __tablename__ = "knowledge_tree_question_requests"
+    user_id = Column(Integer, primary_key=True)
+    client_request_id = Column(String(64), primary_key=True)
+    input_sha256 = Column(String(64), nullable=False)
+    session_key = Column(String(128), nullable=False)
+    # No FK: a cleared question leaves a deletion receipt to reject late retries.
+    question_id = Column(Integer, nullable=True)
+    __table_args__ = (Index("idx_question_receipts_session_user", "session_key", "user_id"),)
 
 
 # 精英想法卡片表
@@ -155,11 +256,39 @@ class KnowledgeMap(Base):
     user_id = Column(Integer, ForeignKey("user_information.id"))
     source_doc_id = Column(Integer, ForeignKey("source_documents.id"))
     map_json = Column(JSON)
-    created_at = Column(DateTime)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    title = Column(Text)
+    summary = Column(Text)
+    node_count = Column(Integer, nullable=False, default=0)
+    summary_ready = Column(Boolean, nullable=False, default=False)
+    server_revision = Column(String(64))
+    __table_args__ = (Index("idx_maps_user_created_id", "user_id", "created_at", "id"),)
     
     # 关系
     user = relationship("UserInformation", back_populates="knowledge_maps")
     source_document = relationship("SourceDocument", back_populates="knowledge_maps")
+
+
+class KnowledgeMapRequest(Base):
+    """Durable, account-scoped creation receipts; existing maps need no column migration."""
+    __tablename__ = "knowledge_map_requests"
+
+    user_id = Column(Integer, ForeignKey("user_information.id"), primary_key=True)
+    client_request_id = Column(
+        String(64).with_variant(VARCHAR(64, charset="ascii", collation="ascii_bin"), "mysql"),
+        primary_key=True,
+    )
+    knowledge_map_id = Column(Integer, ForeignKey("knowledge_maps.id"), nullable=True, index=True)
+
+
+class KnowledgeMapIndexState(Base):
+    """One desired index revision per map/account; deletion survives removal of the map."""
+    __tablename__ = "knowledge_map_index_states"
+    map_id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("user_information.id"), primary_key=True)
+    desired_revision = Column(String(64), nullable=False)
+    deleted = Column(Boolean, nullable=False, default=False)
+    acknowledged_revision = Column(String(64), nullable=True)
 
 # 图谱交互日志表
 class MapInteractionLog(Base):
@@ -226,9 +355,184 @@ class AppUsageLog(Base):
     user = relationship("UserInformation")
 
 
+class MeetingMemo(Base):
+    """服务器端的会议纪要事实记录；音频本体仍由文件/对象存储负责。"""
+
+    __tablename__ = "meeting_memos"
+    __table_args__ = (Index("idx_meeting_memos_user_created_id", "user_id", "created_at", "id"),)
+
+    id = Column(String(64), primary_key=True)
+    user_id = Column(Integer, ForeignKey("user_information.id"), nullable=False, index=True)
+    raw_text = Column(Text, nullable=True)
+    summary = Column(Text, nullable=True)
+    points_json = Column(Text, nullable=True)
+    todos_json = Column(Text, nullable=True)
+    minutes_markdown = Column(Text, nullable=True)
+    audio_file_name = Column(String(255), nullable=True)
+    audio_file_size = Column(Integer, nullable=True)
+    course_name = Column(String(255), nullable=True)
+    topic = Column(String(255), nullable=True)
+    duration = Column(Integer, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    user = relationship("UserInformation")
+
+
+class EliteIdeaSnapshot(Base):
+    """Account-owned complete cards, independent of generated-file/cache lifetimes."""
+    __tablename__ = "elite_idea_snapshots"
+    __table_args__ = (Index("idx_elite_snapshots_user_created_id", "user_id", "created_at", "id"),)
+
+    id = Column(String(64).with_variant(VARCHAR(64, charset="utf8mb4", collation="utf8mb4_bin"), "mysql"), primary_key=True)
+    user_id = Column(Integer, ForeignKey("user_information.id"), nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False, index=True)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    category = Column(Text, nullable=False)
+    title = Column(Text, nullable=False)
+    description = Column(Text, nullable=False)
+    instances = Column(JSON, nullable=False)
+
+
+class EliteIdeaImageAsset(Base):
+    """Immutable image bodies, deduplicated by content; access requires an owned snapshot."""
+    __tablename__ = "elite_idea_image_assets"
+
+    id = Column(String(64), primary_key=True)
+    mime_type = Column(String(32), nullable=False)
+    body = Column(LargeBinary().with_variant(LONGBLOB(), "mysql"), nullable=False)
+
+
+class PhotoSnapshot(Base):
+    __tablename__ = "photo_snapshots"
+    id = Column(String(64).with_variant(VARCHAR(64, charset="ascii", collation="ascii_bin"), "mysql"), primary_key=True)
+    user_id = Column(Integer, ForeignKey("user_information.id"), nullable=False)
+    created_at = Column(DateTime().with_variant(DATETIME(fsp=3), "mysql"), nullable=False)
+    file_name = Column(String(255), nullable=False)
+    mime_type = Column(String(64), nullable=False)
+    sha256 = Column(String(64), nullable=False)
+    byte_size = Column(Integer, nullable=False)
+    body = Column(LargeBinary().with_variant(LONGBLOB(), "mysql"), nullable=False)
+    analysis_json = Column(Text().with_variant(LONGTEXT(), "mysql"))
+    __table_args__ = (Index("ix_photo_owner_created_id", "user_id", "created_at", "id"),)
+
+
+class SparkyLinkSnapshot(Base):
+    __tablename__ = "sparky_link_snapshots"
+    __table_args__ = (Index("idx_sparky_snapshots_user_created_id", "user_id", "created_at", "id"),)
+
+    id = Column(String(64).with_variant(VARCHAR(64, charset="ascii", collation="ascii_bin"), "mysql"), primary_key=True)
+    user_id = Column(Integer, ForeignKey("user_information.id"), nullable=False)
+    date_a = Column(Date, nullable=False)
+    date_b = Column(Date, nullable=False)
+    insight = Column(Text().with_variant(LONGTEXT(), "mysql"), nullable=False)
+    concepts = Column(Text().with_variant(LONGTEXT(), "mysql"), nullable=False)
+    created_at = Column(DateTime, nullable=False)
+
+
+class KnowledgeCardSnapshot(Base):
+    """Exact mobile card snapshots; multiple cards on the same day keep separate identities."""
+
+    __tablename__ = "knowledge_card_snapshots"
+    __table_args__ = (Index("idx_card_snapshots_user_created_id", "user_id", "created_at", "id"),)
+
+    id = Column(String(64), primary_key=True)
+    user_id = Column(Integer, ForeignKey("user_information.id"), nullable=False, index=True)
+    raw_json = Column(JSON, nullable=False)
+    created_at = Column(DateTime, nullable=False, index=True)
+    pdf_display_name = Column(Text, nullable=True)
+    pdf_uri = Column(Text, nullable=True)
+    category = Column(Text, nullable=True)
+    color_hex = Column(Text, nullable=True)
+    header_title = Column(Text, nullable=True)
+    header_subtitle = Column(Text, nullable=True)
+    footer_quote = Column(Text, nullable=True)
+    server_revision = Column(String(64), nullable=True)
+
+
 def get_db():
     db = SessionLocal()
     try:
         yield db
     finally:
         db.close()
+
+
+def ensure_schema_compatibility() -> None:
+    """Apply small additive migrations missing from legacy databases.
+
+    ``create_all`` creates new tables but does not add columns to an existing
+    table. This keeps old MySQL volumes and local SQLite databases compatible
+    while a full migration framework is still unnecessary for this project.
+    """
+    inspector = inspect(engine)
+    migrations = {
+        "knowledge_tree_sessions": {
+            "cleared_at": "ALTER TABLE knowledge_tree_sessions ADD COLUMN cleared_at " + ("DATETIME(6)" if engine.dialect.name == "mysql" else "DATETIME"),
+        },
+        "knowledge_maps": {
+            "title": "ALTER TABLE knowledge_maps ADD COLUMN title TEXT",
+            "summary": "ALTER TABLE knowledge_maps ADD COLUMN summary TEXT",
+            "node_count": "ALTER TABLE knowledge_maps ADD COLUMN node_count INTEGER NOT NULL DEFAULT 0",
+            "summary_ready": "ALTER TABLE knowledge_maps ADD COLUMN summary_ready BOOLEAN NOT NULL DEFAULT 0",
+            "server_revision": "ALTER TABLE knowledge_maps ADD COLUMN server_revision VARCHAR(64)",
+        },
+        "knowledge_card_snapshots": {
+            "server_revision": "ALTER TABLE knowledge_card_snapshots ADD COLUMN server_revision VARCHAR(64)",
+        },
+        "daily_briefs": {
+            "next_review_date": "ALTER TABLE daily_briefs ADD COLUMN next_review_date DATE",
+        },
+        "knowledge_tree_questions": {
+            "tree_id": "ALTER TABLE knowledge_tree_questions ADD COLUMN tree_id VARCHAR(128)",
+            "source": "ALTER TABLE knowledge_tree_questions ADD COLUMN source VARCHAR(255)",
+        },
+    }
+    statements = []
+    for table_name, columns_to_add in migrations.items():
+        existing = {column["name"] for column in inspector.get_columns(table_name)}
+        statements.extend(
+            statement
+            for column_name, statement in columns_to_add.items()
+            if column_name not in existing
+        )
+    index_migrations = {
+        "knowledge_tree_questions": ("idx_knowledge_tree_questions_tree_id", "tree_id"),
+    }
+    for table_name, (index_name, column_name) in index_migrations.items():
+        has_column_index = any(
+            column_name in (index.get("column_names") or [])
+            for index in inspector.get_indexes(table_name)
+        )
+        if not has_column_index:
+            statements.append(f"CREATE INDEX {index_name} ON {table_name} ({column_name})")
+    if not any((index.get("column_names") or [])[:3] == ["user_id", "created_at", "id"]
+        for index in inspector.get_indexes("meeting_memos")):
+        statements.append("CREATE INDEX idx_meeting_memos_user_created_id ON meeting_memos (user_id, created_at, id)")
+    if not any((index.get("column_names") or [])[:3] == ["user_id", "created_at", "id"]
+        for index in inspector.get_indexes("knowledge_card_snapshots")):
+        statements.append("CREATE INDEX idx_card_snapshots_user_created_id ON knowledge_card_snapshots (user_id, created_at, id)")
+    if not any((index.get("column_names") or [])[:3] == ["user_id", "created_at", "id"]
+        for index in inspector.get_indexes("knowledge_maps")):
+        statements.append("CREATE INDEX idx_maps_user_created_id ON knowledge_maps (user_id, created_at, id)")
+    if engine.dialect.name == "mysql":
+        for table_name, column_name in (("knowledge_tree_questions", "created_at"), ("knowledge_tree_sessions", "cleared_at")):
+            column = next((item for item in inspector.get_columns(table_name) if item["name"] == column_name), None)
+            if column and getattr(column["type"], "fsp", None) != 6:
+                nullability = "NULL" if column["nullable"] else "NOT NULL"
+                statements.append(f"ALTER TABLE {table_name} MODIFY COLUMN {column_name} DATETIME(6) {nullability}")
+        for column in inspector.get_columns("source_documents"):
+            if column["name"] in {"file_name", "file_path"} and not isinstance(column["type"], LONGTEXT):
+                statements.append(f"ALTER TABLE source_documents MODIFY COLUMN {column['name']} LONGTEXT NULL")
+        with engine.connect() as connection:
+            elite_collation = connection.execute(text("SELECT COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='elite_idea_snapshots' AND COLUMN_NAME='id'")).scalar_one()
+        if elite_collation != "utf8mb4_bin":
+            # Binary ordering matches mobile ASCII cursor IDs, while preserving any old Unicode ID.
+            statements.append("ALTER TABLE elite_idea_snapshots MODIFY COLUMN id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL")
+    if not any((index.get("column_names") or [])[:3] == ["user_id", "created_at", "id"]
+        for index in inspector.get_indexes("elite_idea_snapshots")):
+        statements.append("CREATE INDEX idx_elite_snapshots_user_created_id ON elite_idea_snapshots (user_id, created_at, id)")
+    if statements:
+        with engine.begin() as connection:
+            for statement in statements:
+                connection.execute(text(statement))

@@ -1,4 +1,5 @@
 import asyncio
+import os
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -6,7 +7,12 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
 from routers import api_router
-from database import engine, Base
+from knowledge_card_api import router as knowledge_card_router
+from elite_idea_api import router as elite_idea_router
+from sparky_link_api import router as sparky_link_router
+from photo_api import router as photo_router
+from knowledge_index_api import router as knowledge_index_router
+from database import engine, Base, ensure_schema_compatibility
 
 app = FastAPI(
     title="Learning Management System API",
@@ -19,8 +25,8 @@ app = FastAPI(
 async def _startup_init_db() -> None:
     """等待 DB 就绪后再建表，避免 docker compose 启动顺序导致的连接拒绝。"""
 
-    max_retries = 30
-    delay_seconds = 2
+    max_retries = int(os.getenv("DB_STARTUP_MAX_RETRIES", "30"))
+    delay_seconds = float(os.getenv("DB_STARTUP_RETRY_SECONDS", "2"))
 
     last_exc: Exception | None = None
     for _ in range(max_retries):
@@ -28,13 +34,13 @@ async def _startup_init_db() -> None:
             with engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
             Base.metadata.create_all(bind=engine)
+            ensure_schema_compatibility()
             return
         except OperationalError as e:
             last_exc = e
             await asyncio.sleep(delay_seconds)
         except Exception as e:
-            last_exc = e
-            await asyncio.sleep(delay_seconds)
+            raise RuntimeError(f"Database schema initialization failed: {e}") from e
 
     # 重试耗尽仍失败，让容器直接退出（compose 会重启），方便尽快暴露问题
     raise RuntimeError(f"Database not ready after retries: {last_exc}")
@@ -50,6 +56,11 @@ app.add_middleware(
 
 # 注册API路由器
 app.include_router(api_router, prefix="/api/v1")
+app.include_router(knowledge_card_router, prefix="/api/v1")
+app.include_router(elite_idea_router, prefix="/api/v1")
+app.include_router(sparky_link_router, prefix="/api/v1")
+app.include_router(photo_router, prefix="/api/v1")
+app.include_router(knowledge_index_router, prefix="/api/v1")
 
 @app.get("/")
 def read_root():
