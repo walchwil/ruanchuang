@@ -14,6 +14,16 @@ from skill.daily_briefing_generator import to_minimal_daily_brief_response
 router = APIRouter()
 project_root = str(Path(__file__).resolve().parents[2])
 
+def _read_owned_brief(path, user_id):
+    try:
+        with open(path, encoding="utf-8") as source:
+            payload = json.load(source)
+        if isinstance(payload, dict) and type(payload.get("user_id")) is int and payload["user_id"] == user_id:
+            return payload
+    except (OSError, ValueError, UnicodeError):
+        pass
+    return None
+
 def _scan_daily_brief_files_for_user(*, user_id: int) -> list[str]:
     """从 data/daily_briefs 扫描指定用户的简报文件路径（兼容多种命名）。"""
 
@@ -33,7 +43,7 @@ def _scan_daily_brief_files_for_user(*, user_id: int) -> list[str]:
 
     # 去重 + 按 mtime 新到旧
     seen: set[str] = set()
-    deduped = [p for p in paths if not (p in seen or seen.add(p))]
+    deduped = [p for p in paths if not (p in seen or seen.add(p)) and _read_owned_brief(p, user_id) is not None]
     deduped.sort(key=os.path.getmtime, reverse=True)
     return deduped
 
@@ -129,13 +139,9 @@ async def recommend_content_get(user_id: int = 3, limit: int = 1):
             if not isinstance(brief_id, int) or brief_id < 0 or brief_id >= len(paths):
                 continue
             path = paths[brief_id]
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    payload = json.load(f)
-            except Exception:
-                payload = {}
-            if not isinstance(payload, dict):
-                payload = {}
+            payload = _read_owned_brief(path, user_id)
+            if payload is None:
+                continue
 
             minimal = to_minimal_daily_brief_response(payload=payload)
             minimal.pop("updated_at", None)
