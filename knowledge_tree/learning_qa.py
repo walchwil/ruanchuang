@@ -6,7 +6,13 @@
 from typing import Dict, Any, Optional, List
 import os
 import json
+import time
+import threading
 from datetime import datetime
+try:
+    from .structure_context import build_structure_context, normalize_node_path
+except ImportError:
+    from structure_context import build_structure_context, normalize_node_path
 
 # 导入 ChromaDB 上下文压缩模块
 from chroma_search import (
@@ -14,6 +20,8 @@ from chroma_search import (
     ConversationHistory,
     get_chroma_client,
     get_embedding_function,
+    get_owned_embedding_function,
+    owned_collection_name,
     DEFAULT_CHROMA_PATH
 )
 
@@ -25,6 +33,8 @@ DEFAULT_COLLECTION = "concepts"
 LEARNING_ANALYSIS_COLLECTION = "learning_analysis"
 
 
+
+
 class LearningQASystem:
     """学习问答系统"""
 
@@ -33,7 +43,8 @@ class LearningQASystem:
         chroma_path: str = DEFAULT_CHROMA_PATH,
         learning_collection: str = LEARNING_ANALYSIS_COLLECTION,
         qa_collection: str = DEFAULT_COLLECTION,
-        max_history_turns: int = 10
+        max_history_turns: int = 10,
+        owned: bool = False,
     ):
         """
         初始化学习问答系统
@@ -45,23 +56,31 @@ class LearningQASystem:
             max_history_turns: 对话历史最大轮数
         """
         self.chroma_path = chroma_path
+        self.request_lock = threading.RLock()
+        embedding = get_owned_embedding_function() if owned else None
+        if owned:
+            learning_collection = owned_collection_name("owned_learning_analysis")
+            qa_collection = owned_collection_name()
 
         # 学习分析检索器
         self.learning_search = ContextualCompressionSearch(
             collection_name=learning_collection,
             chroma_path=chroma_path,
-            max_history_turns=max_history_turns
+            max_history_turns=max_history_turns,
+            embedding_function=embedding
         )
 
         # 问答知识检索器
         self.qa_search = ContextualCompressionSearch(
             collection_name=qa_collection,
             chroma_path=chroma_path,
-            max_history_turns=max_history_turns
+            max_history_turns=max_history_turns,
+            embedding_function=embedding
         )
 
         # 对话历史
         self.conversation_history = ConversationHistory(max_turns=max_history_turns)
+        self.trajectory_history: List[Dict[str, Any]] = []
 
         # LLM 客户端
         self.llm_client = None
@@ -74,13 +93,22 @@ class LearningQASystem:
         
         self.llm_client = get_qwen_client()
         if self.llm_client:
-            self.learning_search.set_llm_client(self.llm_client)
-            self.qa_search.set_llm_client(self.llm_client)
+            enable_rewrite = os.getenv("KNOWLEDGE_TREE_ENABLE_LLM_REWRITE", "0") == "1"
+            self.learning_search.set_llm_client(self.llm_client, enable_query_rewrite=enable_rewrite)
+            self.qa_search.set_llm_client(self.llm_client, enable_query_rewrite=enable_rewrite)
             print("✅ LLM 客户端初始化成功")
         else:
             print("⚠️ LLM 客户端初始化失败，请检查 DASHSCOPE_API_KEY")
 
-    def retrieve_learning_context(self, query: str, n_results: int = 5) -> Dict[str, Any]:
+    def retrieve_learning_context(
+        self,
+        query: str,
+        n_results: int = 5,
+        query_context: str = "",
+        node_id: str = "",
+        node_path: str = "",
+        where: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """
         检索历史学习分析
 
@@ -95,16 +123,30 @@ class LearningQASystem:
             query=query,
             n_results=n_results,
             use_history=True,
-            use_compression=True
+            use_compression=True,
+            query_context=query_context,
+            structural_node_id=node_id,
+            structural_path=node_path,
+            where=where,
         )
         return {
             "query": result.query,
             "documents": result.documents,
             "scores": result.scores,
-            "reformulated_query": result.reformulated_query
+            "reformulated_query": result.reformulated_query,
+            "ids": result.ids or [],
+            "metadatas": result.metadatas or [],
         }
 
-    def retrieve_qa_context(self, query: str, n_results: int = 5) -> Dict[str, Any]:
+    def retrieve_qa_context(
+        self,
+        query: str,
+        n_results: int = 5,
+        query_context: str = "",
+        where: Optional[Dict[str, Any]] = None,
+        node_id: str = "",
+        node_path: str = "",
+    ) -> Dict[str, Any]:
         """
         检索问答知识
 
@@ -115,24 +157,32 @@ class LearningQASystem:
         Returns:
             检索结果字典
         """
+        # An empty scoped result stays empty; never broaden it to another account/tree.
         result = self.qa_search.search_with_context(
             query=query,
             n_results=n_results,
             use_history=True,
-            use_compression=True
+            use_compression=True,
+            query_context=query_context,
+            where=where,
+            structural_node_id=node_id,
+            structural_path=node_path,
         )
         return {
             "query": result.query,
             "documents": result.documents,
             "scores": result.scores,
-            "reformulated_query": result.reformulated_query
+            "reformulated_query": result.reformulated_query,
+            "ids": result.ids or [],
+            "metadatas": result.metadatas or [],
         }
 
     def generate_answer(
         self,
         query: str,
         learning_context: List[str],
-        qa_context: List[str]
+        qa_context: List[str],
+        structure_context: str = "",
     ) -> str:
         """
         生成回答
@@ -156,6 +206,8 @@ class LearningQASystem:
 
         if qa_context:
             context_parts.append("【相关知识】\n" + "\n".join(qa_context))
+        if structure_context:
+            context_parts.append("【当前知识结构与前序轨迹】\n" + structure_context)
 
         context_str = "\n\n".join(context_parts) if context_parts else "无相关上下文"
 
@@ -251,7 +303,8 @@ class LearningQASystem:
         self,
         query: str,
         learning_analysis: str,
-        metadata: Optional[Dict] = None
+        metadata: Optional[Dict] = None,
+        doc_id: Optional[str] = None,
     ) -> str:
         """
         保存学习分析到 ChromaDB
@@ -276,7 +329,7 @@ class LearningQASystem:
             "type": "learning_analysis"
         })
 
-        doc_id = str(uuid.uuid4())
+        doc_id = doc_id or str(uuid.uuid4())
         self.learning_search.add_documents(
             documents=[doc_content],
             metadatas=[doc_metadata],
@@ -290,7 +343,10 @@ class LearningQASystem:
         query: str,
         n_learning_results: int = 3,
         n_qa_results: int = 5,
-        save_analysis: bool = True
+        save_analysis: bool = True,
+        node_context: Optional[Dict[str, Any]] = None,
+        trajectory: Optional[List[Dict[str, Any]]] = None,
+        generate_analysis: bool = True,
     ) -> Dict[str, Any]:
         """
         回答用户问题（主入口）
@@ -304,38 +360,104 @@ class LearningQASystem:
         Returns:
             包含回答和学习分析的字典
         """
+        started_at = time.perf_counter()
+        trajectory = trajectory if trajectory is not None else self.trajectory_history
+        structure_context = build_structure_context(node_context, trajectory)
+        tree_id = str((node_context or {}).get("tree_id") or (node_context or {}).get("treeId") or "").strip()
+        owner = (node_context or {}).get("user_id", (node_context or {}).get("userId"))
+        map_id = (node_context or {}).get("map_id", (node_context or {}).get("mapId"))
+        if owner is not None and (type(owner) is not int or owner <= 0):
+            raise ValueError("Invalid question account")
+        if map_id is not None and (type(map_id) is not int or map_id <= 0):
+            raise ValueError("Invalid knowledge map identity")
+        filters = [{"userId": owner}] if owner is not None else []
+        if tree_id: filters.append({"rootId": tree_id})
+        if map_id is not None: filters.append({"mapId": map_id})
+        where = {"$and": filters} if len(filters) > 1 else (filters[0] if filters else None)
+        learning_filters = [{"userId": owner}] if owner is not None else []
+        if tree_id: learning_filters.append({"treeId": tree_id})
+        if map_id is not None: learning_filters.append({"mapId": map_id})
+        learning_where = {"$and": learning_filters} if len(learning_filters) > 1 else (learning_filters[0] if learning_filters else None)
+
         # 1. 记录用户问题到对话历史
         self.conversation_history.add_user_message(query)
 
         # 2. 检索相关上下文
-        learning_result = self.retrieve_learning_context(query, n_learning_results)
-        qa_result = self.retrieve_qa_context(query, n_qa_results)
+        raw_node_id = str((node_context or {}).get("node_id") or (node_context or {}).get("nodeId") or "")
+        raw_node_path = normalize_node_path(
+            (node_context or {}).get("node_path") or (node_context or {}).get("nodePath")
+        )
+        learning_result = self.retrieve_learning_context(
+            query,
+            n_learning_results,
+            structure_context,
+            node_id=raw_node_id,
+            node_path=raw_node_path,
+            where=learning_where,
+        )
+        qa_result = self.retrieve_qa_context(
+            query,
+            n_qa_results,
+            query_context=structure_context,
+            where=where,
+            node_id=raw_node_id,
+            node_path=raw_node_path,
+        )
+        retrieval_latency_ms = int((time.perf_counter() - started_at) * 1000)
 
         # 3. 生成回答
         answer = self.generate_answer(
             query=query,
             learning_context=learning_result["documents"],
-            qa_context=qa_result["documents"]
+            qa_context=qa_result["documents"],
+            structure_context=structure_context,
         )
 
         # 4. 生成学习分析
-        learning_analysis = self.generate_learning_analysis(
-            query=query,
-            answer=answer,
-            learning_context=learning_result["documents"],
-            qa_context=qa_result["documents"]
-        )
+        learning_analysis = None
+        if generate_analysis:
+            learning_analysis = self.generate_learning_analysis(
+                query=query,
+                answer=answer,
+                learning_context=learning_result["documents"],
+                qa_context=qa_result["documents"]
+            )
 
         # 5. 保存学习分析（可选）
         analysis_id = None
-        if save_analysis:
+        if save_analysis and learning_analysis:
+            analysis_metadata = {
+                "userId": owner,
+                "mapId": map_id,
+                "treeId": str((node_context or {}).get("tree_id") or (node_context or {}).get("treeId") or ""),
+                "nodeId": str((node_context or {}).get("node_id") or (node_context or {}).get("nodeId") or ""),
+                "nodePath": normalize_node_path(
+                    (node_context or {}).get("node_path") or (node_context or {}).get("nodePath")
+                ),
+                "nodeTitle": str(
+                    (node_context or {}).get("node_title")
+                    or (node_context or {}).get("nodeTitle")
+                    or ""
+                ),
+            }
             analysis_id = self.save_learning_analysis(
                 query=query,
-                learning_analysis=learning_analysis
+                learning_analysis=learning_analysis,
+                metadata={key: value for key, value in analysis_metadata.items() if value},
             )
 
         # 6. 记录回答到对话历史
         self.conversation_history.add_assistant_message(answer)
+        self.trajectory_history.append(
+            {
+                "query": query,
+                "answer": answer,
+                "node_id": raw_node_id,
+                "node_path": raw_node_path,
+                "node_title": str((node_context or {}).get("node_title") or ""),
+            }
+        )
+        self.trajectory_history = self.trajectory_history[-self.conversation_history.max_turns:]
 
         return {
             "query": query,
@@ -343,8 +465,40 @@ class LearningQASystem:
             "learning_analysis": learning_analysis,
             "analysis_id": analysis_id,
             "learning_context": learning_result["documents"],
-            "qa_context": qa_result["documents"]
+            "qa_context": qa_result["documents"],
+            "rewritten_query": qa_result.get("reformulated_query"),
+            "retrieved_node_ids": qa_result.get("ids", []),
+            "retrieval_latency_ms": retrieval_latency_ms,
+            "structure_context": structure_context,
         }
+
+    def complete_learning_analysis(
+        self,
+        result: Dict[str, Any],
+        node_context: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        """Generate and persist the optional analysis after the answer is sent."""
+        analysis = self.generate_learning_analysis(
+            query=str(result.get("query") or ""),
+            answer=str(result.get("answer") or ""),
+            learning_context=list(result.get("learning_context") or []),
+            qa_context=list(result.get("qa_context") or []),
+        )
+        if not analysis or analysis.startswith(("生成学习分析失败", "LLM 客户端未初始化")):
+            return None
+        metadata = {
+            "userId": (node_context or {}).get("user_id"),
+            "mapId": (node_context or {}).get("map_id"),
+            "treeId": str((node_context or {}).get("tree_id") or ""),
+            "nodeId": str((node_context or {}).get("node_id") or ""),
+            "nodePath": normalize_node_path((node_context or {}).get("node_path")),
+            "nodeTitle": str((node_context or {}).get("node_title") or ""),
+        }
+        return self.save_learning_analysis(
+            query=str(result.get("query") or ""),
+            learning_analysis=analysis,
+            metadata={key: value for key, value in metadata.items() if value},
+        )
 
     def get_conversation_history(self) -> List[Dict]:
         """获取对话历史"""
@@ -353,22 +507,47 @@ class LearningQASystem:
             for m in self.conversation_history.messages
         ]
 
+    def restore_conversation_history(self, items: List[Dict[str, Any]]) -> None:
+        """Restore a bounded history loaded from the relational trajectory store."""
+        self.conversation_history.clear()
+        self.trajectory_history = list(items[-self.conversation_history.max_turns:])
+        self.learning_search.clear_history()
+        self.qa_search.clear_history()
+        for item in items[-self.conversation_history.max_turns:]:
+            query = str(item.get("query") or "").strip()
+            if not query:
+                continue
+            self.conversation_history.add_user_message(query)
+            answer = str(item.get("answer") or "").strip()
+            if answer:
+                self.conversation_history.add_assistant_message(answer)
+            self.learning_search.conversation_history.add_user_message(query)
+            self.qa_search.conversation_history.add_user_message(query)
+            if answer:
+                self.learning_search.conversation_history.add_assistant_message(answer)
+                self.qa_search.conversation_history.add_assistant_message(answer)
+
     def clear_history(self):
         """清空对话历史"""
         self.conversation_history.clear()
+        self.trajectory_history = []
+        self.learning_search.clear_history()
+        self.qa_search.clear_history()
 
 
 # ============ 便捷函数 ============
 def create_qa_system(
     chroma_path: str = DEFAULT_CHROMA_PATH,
     learning_collection: str = LEARNING_ANALYSIS_COLLECTION,
-    qa_collection: str = DEFAULT_COLLECTION
+    qa_collection: str = DEFAULT_COLLECTION,
+    owned: bool = False,
 ) -> LearningQASystem:
     """创建学习问答系统实例"""
     return LearningQASystem(
         chroma_path=chroma_path,
         learning_collection=learning_collection,
-        qa_collection=qa_collection
+        qa_collection=qa_collection,
+        owned=owned,
     )
 
 

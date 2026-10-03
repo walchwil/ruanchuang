@@ -9,6 +9,8 @@ from typing import List, Dict, Optional, Any
 from datetime import datetime
 import uvicorn
 import os
+import threading
+from collections import OrderedDict
 
 # 全局 QA 系统（会懒性初始化）
 qa_system = None
@@ -150,6 +152,12 @@ class QARequest(BaseModel):
     """RAG 问答请求"""
     sessionId: str = Field(..., description="会话 ID")
     query: str = Field(..., description="用户问题")
+    userId: Optional[int] = Field(default=None, ge=1, description="用户 ID")
+    treeId: Optional[str] = Field(default=None, description="知识树根节点 ID")
+    mapId: Optional[int] = Field(default=None, ge=1, description="服务器知识树 ID")
+    nodeId: Optional[str] = Field(default=None, description="当前知识节点 ID")
+    nodePath: Optional[List[str] | str] = Field(default=None, description="当前节点路径")
+    nodeTitle: Optional[str] = Field(default=None, description="当前节点标题")
     nLearningResults: int = Field(default=3, ge=1, le=10, description="学习分析结果数")
     nQaResults: int = Field(default=5, ge=1, le=10, description="QA 结果数")
     saveAnalysis: bool = Field(default=True, description="是否保存分析")
@@ -396,13 +404,21 @@ def list_collections():
 
 
 # ============ RAG 问答端点 ============
-qa_sessions: Dict[str, Any] = {}
+qa_sessions = OrderedDict()
+_session_lock = threading.Lock()
 
-def get_session_qa(session_id: str):
+def get_session_qa(session_id: str, user_id=None, tree_id=None, map_id=None):
     """获取或创建会话的 QA 系统"""
-    if session_id not in qa_sessions:
-        qa_sessions[session_id] = get_qa_system()
-    return qa_sessions[session_id]
+    key = (user_id, str(tree_id or "").strip(), map_id, session_id)
+    with _session_lock:
+        if key not in qa_sessions:
+            from learning_qa import create_qa_system
+            qa_sessions[key] = create_qa_system(owned=user_id is not None)
+        qa = qa_sessions[key]
+        qa_sessions.move_to_end(key)
+        while len(qa_sessions) > max(1, int(os.getenv("KNOWLEDGE_TREE_MAX_SESSIONS", "128"))):
+            qa_sessions.popitem(last=False)
+        return qa
 
 
 @app.post("/api/v1/qa/ask")
@@ -422,13 +438,23 @@ def qa_ask(request: QARequest):
         HTTPException: 500 - 问答处理失败
     """
     try:
-        qa = get_session_qa(request.sessionId)
-        result = qa.answer(
-            query=request.query,
-            n_learning_results=request.nLearningResults,
-            n_qa_results=request.nQaResults,
-            save_analysis=request.saveAnalysis
-        )
+        qa = get_session_qa(request.sessionId, request.userId, request.treeId, request.mapId)
+        with qa.request_lock:
+            result = qa.answer(
+                query=request.query,
+                n_learning_results=request.nLearningResults,
+                n_qa_results=request.nQaResults,
+                save_analysis=request.saveAnalysis,
+                node_context={
+                    "user_id": request.userId,
+                    "map_id": request.mapId,
+                    "tree_id": request.treeId,
+                    "node_id": request.nodeId,
+                    "node_path": request.nodePath,
+                    "node_title": request.nodeTitle,
+                },
+                trajectory=getattr(qa, "trajectory_history", []),
+            )
         return create_response(
             200,
             "success",
@@ -439,7 +465,11 @@ def qa_ask(request: QARequest):
                 "learningAnalysis": result.get("learning_analysis"),
                 "analysisId": result.get("analysis_id"),
                 "learningContext": result.get("learning_context"),
-                "qaContext": result.get("qa_context")
+                "qaContext": result.get("qa_context"),
+                "rewrittenQuery": result.get("rewritten_query"),
+                "retrievedNodeIds": result.get("retrieved_node_ids", []),
+                "retrievalLatencyMs": result.get("retrieval_latency_ms"),
+                "nodeId": request.nodeId,
             }
         )
     except Exception as e:

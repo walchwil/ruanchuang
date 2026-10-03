@@ -11,15 +11,41 @@ import os
 import re
 import hashlib
 import math
+from pathlib import Path
+
+# Model caches belong with project data (D: on this Windows workstation).
+_model_directory = Path(__file__).resolve().parents[1] / "data" / "models"
+os.environ.setdefault("HF_HOME", str(_model_directory / "huggingface"))
+os.environ.setdefault("TORCH_HOME", str(_model_directory / "torch"))
 
 # ============ 配置 ============
 EMBEDDING_MODEL = "BAAI/bge-small-zh-v1.5"
-DEFAULT_CHROMA_PATH = "./chroma_db"
+DEFAULT_CHROMA_PATH = os.getenv("KNOWLEDGE_TREE_CHROMA_PATH", "./chroma_db")
 DEFAULT_COLLECTION = "concepts"
 
 # 初始化
 _embedding_function = None
-_chroma_client = None
+_chroma_clients: Dict[str, Any] = {}
+_owned_embedding_function = None
+
+
+def owned_collection_name(prefix: str = "owned_knowledge_maps") -> str:
+    # Separate vector spaces: a hash smoke test must never contaminate semantic vectors.
+    mode = str(os.getenv("KNOWLEDGE_TREE_EMBEDDING_MODE", "")).strip().lower()
+    suffix = f"hash_{int(os.getenv('KNOWLEDGE_TREE_HASH_EMBED_DIM', '384'))}" if mode == "hash" else "bge_small_zh_v1_5"
+    return f"{prefix}_{suffix}"
+
+
+def get_owned_embedding_function():
+    global _owned_embedding_function
+    if _owned_embedding_function is None:
+        if str(os.getenv("KNOWLEDGE_TREE_EMBEDDING_MODE", "")).strip().lower() == "hash":
+            _owned_embedding_function = get_embedding_function()
+        else:
+            # Keep the durable job pending when the configured model is unavailable.
+            # Switching vector spaces silently would make subsequent queries incorrect.
+            _owned_embedding_function = embedding_functions.SentenceTransformerEmbeddingFunction(model_name=EMBEDDING_MODEL)
+    return _owned_embedding_function
 
 
 def get_embedding_function():
@@ -55,13 +81,8 @@ def get_embedding_function():
                     return [[float(x) for x in row] for row in vecs]
                 return []
 
-            def embed_query(self, input: Any, **kwargs) -> List[float]:
-                if isinstance(input, list):
-                    text = input[0] if input else ""
-                else:
-                    text = input
-                vecs = self._normalize_vectors(self([text]))
-                return vecs[0] if vecs else []
+            def embed_query(self, input: Any, **kwargs) -> List[List[float]]:
+                return self._normalize_vectors(self(input if isinstance(input, list) else [input]))
 
             def embed_documents(self, input: List[str], **kwargs) -> List[List[float]]:
                 return self._normalize_vectors(self(list(input)))
@@ -128,14 +149,9 @@ def get_embedding_function():
                     return [[float(x) for x in row] for row in vecs]
                 return []
 
-            def embed_query(self, input: Any, **kwargs) -> List[float]:
+            def embed_query(self, input: Any, **kwargs) -> List[List[float]]:
                 # 统一走 __call__，保证触发 call-time fallback
-                if isinstance(input, list):
-                    text = input[0] if input else ""
-                else:
-                    text = input
-                vecs = self._normalize_vectors(self([text]))
-                return vecs[0] if vecs else []
+                return self._normalize_vectors(self(input if isinstance(input, list) else [input]))
 
             def embed_documents(self, input: List[str], **kwargs) -> List[List[float]]:
                 return self._normalize_vectors(self(list(input)))
@@ -167,10 +183,13 @@ def get_embedding_function():
 
 def get_chroma_client(path: str = DEFAULT_CHROMA_PATH):
     """获取或创建 ChromaDB 客户端"""
-    global _chroma_client
-    if _chroma_client is None:
-        _chroma_client = chromadb.PersistentClient(path=path)
-    return _chroma_client
+    normalized_path = os.path.abspath(os.path.expanduser(str(path or DEFAULT_CHROMA_PATH)))
+    client = _chroma_clients.get(normalized_path)
+    if client is None:
+        os.makedirs(normalized_path, exist_ok=True)
+        client = chromadb.PersistentClient(path=normalized_path)
+        _chroma_clients[normalized_path] = client
+    return client
 
 
 # ============ 数据类 ============
@@ -190,6 +209,9 @@ class ContextResult:
     scores: List[float]
     conversation_history: List[Message] = None
     reformulated_query: str = None  # 重构后的查询
+    metadatas: List[Dict[str, Any]] = None
+    ids: List[str] = None
+    distances: List[float] = None
 
 
 # ============ 对话历史管理器 ============
@@ -349,7 +371,8 @@ class ContextualCompressionSearch:
         self,
         collection_name: str = DEFAULT_COLLECTION,
         chroma_path: str = DEFAULT_CHROMA_PATH,
-        max_history_turns: int = 10
+        max_history_turns: int = 10,
+        embedding_function=None,
     ):
         self.client = get_chroma_client(chroma_path)
         self.collection_name = collection_name
@@ -357,7 +380,7 @@ class ContextualCompressionSearch:
         # 获取或创建集合
         self.collection = self.client.get_or_create_collection(
             name=collection_name,
-            embedding_function=get_embedding_function()
+            embedding_function=embedding_function or get_embedding_function()
         )
 
         # 对话历史
@@ -369,10 +392,12 @@ class ContextualCompressionSearch:
         # LLM 客户端
         self.llm_client = None
 
-    def set_llm_client(self, client):
+    def set_llm_client(self, client, enable_query_rewrite: bool = False):
         """设置 LLM 客户端"""
         self.llm_client = client
-        self.query_reformulator.llm_client = client
+        # 查询改写会在最终回答前额外调用一次大模型，默认使用本地规则，
+        # 让结构上下文直接进入一次检索请求，降低课堂场景 TTFT。
+        self.query_reformulator.llm_client = client if enable_query_rewrite else None
 
     # ============ 文档操作 ============
     def add_documents(
@@ -382,21 +407,16 @@ class ContextualCompressionSearch:
         ids: Optional[List[str]] = None
     ) -> List[str]:
         """添加文档"""
+        explicit_ids = ids is not None
         if ids is None:
             ids = [f"doc_{i}" for i in range(len(documents))]
 
-        # 如果没有提供元数据，不传递该参数
+        # 上传知识树时传入稳定 ID，使用 upsert 避免重复入库；旧调用未传 ID 时保留 add 行为。
+        write = self.collection.upsert if explicit_ids else self.collection.add
         if metadatas is None:
-            self.collection.add(
-                documents=documents,
-                ids=ids
-            )
+            write(documents=documents, ids=ids)
         else:
-            self.collection.add(
-                documents=documents,
-                metadatas=metadatas,
-                ids=ids
-            )
+            write(documents=documents, metadatas=metadatas, ids=ids)
         return ids
 
     def add_pdf_content(
@@ -429,7 +449,8 @@ class ContextualCompressionSearch:
         self,
         query: str,
         n_results: int = 5,
-        include_history: bool = False
+        include_history: bool = False,
+        where: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         基础向量搜索
@@ -442,10 +463,10 @@ class ContextualCompressionSearch:
         Returns:
             搜索结果字典
         """
-        results = self.collection.query(
-            query_texts=[query],
-            n_results=n_results
-        )
+        query_kwargs = {"query_texts": [query], "n_results": n_results}
+        if where:
+            query_kwargs["where"] = where
+        results = self.collection.query(**query_kwargs)
 
         def _first_or_empty(v: Any) -> list:
             # chroma 通常返回 List[List[...]]；但在异常/空结果时可能返回 []
@@ -467,7 +488,11 @@ class ContextualCompressionSearch:
         n_results: int = 5,
         n_after_compression: int = 3,
         use_history: bool = True,
-        use_compression: bool = True
+        use_compression: bool = True,
+        query_context: str = "",
+        where: Optional[Dict[str, Any]] = None,
+        structural_node_id: str = "",
+        structural_path: str = "",
     ) -> ContextResult:
         """
         带上下文压缩的搜索（考虑对话历史）
@@ -494,11 +519,15 @@ class ContextualCompressionSearch:
                 self.conversation_history.messages
             )
 
-        # 3. 执行检索
-        results = self.collection.query(
-            query_texts=[reformulated_query],
-            n_results=n_results
-        )
+        # 3. 将节点路径和前序轨迹拼入检索查询，避免额外的大模型改写调用。
+        retrieval_query = reformulated_query
+        if query_context:
+            retrieval_query = f"{reformulated_query}\n结构上下文：\n{query_context}"
+
+        query_kwargs = {"query_texts": [retrieval_query], "n_results": n_results}
+        if where:
+            query_kwargs["where"] = where
+        results = self.collection.query(**query_kwargs)
 
         def _first_or_empty(v: Any) -> list:
             if isinstance(v, list) and v:
@@ -507,6 +536,61 @@ class ContextualCompressionSearch:
 
         documents = _first_or_empty(results.get("documents"))
         distances = _first_or_empty(results.get("distances"))
+        metadatas = _first_or_empty(results.get("metadatas"))
+        ids = _first_or_empty(results.get("ids"))
+
+        if structural_node_id:
+            try:
+                exact = self.collection.get(
+                    where={"$and": [where, {"nodeId": str(structural_node_id)}]} if where else {"nodeId": str(structural_node_id)},
+                    include=["documents", "metadatas"],
+                )
+                exact_documents = exact.get("documents") or []
+                exact_metadatas = exact.get("metadatas") or []
+                exact_ids = exact.get("ids") or []
+                for index, document in enumerate(exact_documents):
+                    exact_id = exact_ids[index] if index < len(exact_ids) else ""
+                    if exact_id and exact_id in ids:
+                        continue
+                    documents.insert(index, document)
+                    metadatas.insert(index, exact_metadatas[index] if index < len(exact_metadatas) else {})
+                    ids.insert(index, exact_id)
+                    distances.insert(index, 0.0)
+            except Exception:
+                # 旧集合可能没有 nodeId 元数据，继续使用向量召回结果。
+                pass
+
+        # 在向量相似度相近时给当前节点、同一路径和显式关联节点加权。
+        # 这是纯本地计算，不增加一次模型调用。
+        if documents and metadatas:
+            node_id = str(structural_node_id or "").strip()
+            path_tokens = {
+                token.strip().lower()
+                for token in re.split(r"[>/]", str(structural_path or ""))
+                if token.strip()
+            }
+            ranked = []
+            for index, document in enumerate(documents):
+                metadata = metadatas[index] if index < len(metadatas) else {}
+                distance = float(distances[index]) if index < len(distances) else 1.0
+                score = 1.0 / (1.0 + max(distance, 0.0))
+                if node_id and str(metadata.get("nodeId") or "") == node_id:
+                    score += 0.35
+                if node_id and str(metadata.get("relatedNodeId") or "") == node_id:
+                    score += 0.20
+                metadata_path = {
+                    token.strip().lower()
+                    for token in re.split(r"[>/]", str(metadata.get("path") or ""))
+                    if token.strip()
+                }
+                if path_tokens and metadata_path:
+                    score += min(len(path_tokens & metadata_path) * 0.06, 0.18)
+                ranked.append((score, document, distance, metadata, ids[index] if index < len(ids) else ""))
+            ranked.sort(key=lambda item: item[0], reverse=True)
+            documents = [item[1] for item in ranked]
+            distances = [item[2] for item in ranked]
+            metadatas = [item[3] for item in ranked]
+            ids = [item[4] for item in ranked]
 
         if not documents:
             return ContextResult(
@@ -514,7 +598,10 @@ class ContextualCompressionSearch:
                 reformulated_query=reformulated_query,
                 documents=[],
                 scores=[],
-                conversation_history=self.conversation_history.get_history()
+                conversation_history=self.conversation_history.get_history(),
+                metadatas=[],
+                ids=[],
+                distances=[]
             )
 
         # 4. 上下文压缩
@@ -534,7 +621,10 @@ class ContextualCompressionSearch:
             reformulated_query=reformulated_query,
             documents=documents,
             scores=scores,
-            conversation_history=self.conversation_history.get_history()
+            conversation_history=self.conversation_history.get_history(),
+            metadatas=metadatas[:len(documents)],
+            ids=ids[:len(documents)],
+            distances=distances[:len(documents)]
         )
 
     def _compress_documents(
