@@ -8,20 +8,27 @@ import shutil
 import threading
 import base64
 import hashlib
-import tempfile
-from pathlib import Path
+import asyncio
 from collections import OrderedDict
-from datetime import date, timedelta, datetime
-from urllib.parse import urlparse
-from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks, Form, Response
+from datetime import datetime
+from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks, Form, Response, Query
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from typing import List, Dict, Any, Optional
-import base64
-import requests
+
+# Resolve local packages before importing skills and API adapters.  This keeps
+# both documented entrypoints working: ``python run/server.py`` and
+# ``python -m run.server``.
+project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+knowledge_tree_root = os.path.join(project_root, "knowledge_tree")
+if os.path.isdir(knowledge_tree_root) and knowledge_tree_root not in sys.path:
+    sys.path.insert(0, knowledge_tree_root)
+
 from skill.pdf_processor import process_pdf_file
-from skill.lecture_handout_generator import process_pdf_to_handout
+from skill.lecture_handout_generator import process_pdf_to_handout, handout_to_markdown
 from skill.screenshot_analyzer import (
     analyze_screenshot_bytes,
     extract_all_info_from_screenshot_bytes,
@@ -30,14 +37,39 @@ from skill.screenshot_analyzer import (
 from skill.recommendation_engine import analyze_user_profile, generate_recommendations
 from skill.meeting_transcriber import transcribe_audio_file
 from skill.query_rewriter import semantic_rewrite
-from skill.chat_manager import create_chat_session
 from skill.config import UPLOAD_DIR
-from skill.chat_memory import (
-    get_default_paths,
-    load_latest_summaries,
-    build_memory_system_prompt,
-    record_exchange_and_update_summaries,
+from run.api.chat import (
+    router as chat_router,
+    ChatRequest,
+    ChatHistoryRequest,
+    chat,
+    get_chat_history,
+    clear_chat_history,
 )
+from run.services.screenshot_service import process_screenshot
+from run.services.upload_service import save_upload
+from run.services.learning_db import (
+    api_base_url as _learning_db_api_base_url,
+    persist_user_screenshot as _persist_user_screenshot,
+    requests_session_for_url as _requests_session_for_url,
+    try_extract_user_id_from_jwt as _try_extract_user_id_from_jwt,
+)
+from run.services.knowledge_trajectory import (
+    load_recent_questions as _load_recent_knowledge_questions,
+)
+from run.services.elite_ideas_persistence import (
+    _try_persist_elite_ideas_file_to_learning_db,
+)
+from run.services.elite_history import owned_filename, scope_payload, persist_owned_file, replay_owned_files
+from run.services.sparky_history import generate_owned_link, try_persist_link_archive, replay_link_archives
+from run.services.photo_history import generate_owned_photo, try_persist_photo_archive, replay_photo_archives
+from run.services.pdf_jobs import PdfJobStore, PdfJobConflict
+from run.services.pdf_history import try_deliver_pdf_tree, replay_pdf_history
+from run.services.pdf_derivatives import PdfDerivativeStore
+from run.services.knowledge_index import flatten_tree_to_docs as _kt_flatten_tree_to_docs, KnowledgeIndexConsumer
+from run.services.knowledge_questions import KnowledgeQuestionStore, QuestionCleared, QuestionAnswerPending, _time as _question_time
+
+QUESTION_JOBS = KnowledgeQuestionStore(os.getenv("KNOWLEDGE_QUESTION_DIR") or os.path.join(project_root, "data", "knowledge_questions"))
 from skill.ebbinghaus_recommender import recommend_ebbinghaus_brief
 from skill.elite_ideas_extractor import process_handout_to_elite_ideas
 from skill.daily_briefing_generator import (
@@ -50,6 +82,7 @@ from skill.daily_briefing_generator import (
     process_handout_to_daily_brief_for_db,
     save_daily_brief_payload,
     to_minimal_daily_brief_response,
+    _build_daily_brief_create_payload,
 )
 from skill.knowledge_tree_generator import process_bytes_to_knowledge_tree
 from skill.sparklink_brief_generator import process_sparklink_brief
@@ -103,40 +136,9 @@ def _build_user_history_from_daily_briefs(*, user_id: int) -> tuple[list[dict], 
     return user_history, total_briefs, paths
 
 
-# 确保项目根目录在 sys.path 中
-project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if project_root not in sys.path:
-    sys.path.insert(0, project_root)
-
-# 确保 knowledge_tree 目录在 sys.path 中（该目录内部使用“脚本式导入”，如 from learning_qa import ...）
-knowledge_tree_root = os.path.join(project_root, "knowledge_tree")
-if os.path.isdir(knowledge_tree_root) and knowledge_tree_root not in sys.path:
-    sys.path.insert(0, knowledge_tree_root)
-
-
 # 初始化 FastAPI
 app = FastAPI(title="PDF to NoteCard API")
-
-
-def _learning_db_api_base_url() -> str:
-    return (os.getenv("LEARNING_DB_API_BASE_URL") or "http://localhost:8000/api/v1").rstrip("/")
-
-
-def _requests_session_for_url(url: str) -> requests.Session:
-    """为指定 URL 创建 requests Session。
-
-    在当前环境里可能存在 HTTP_PROXY/HTTPS_PROXY，但未设置 NO_PROXY，
-    会导致 Python 对 localhost 的调用走代理并失败。
-    """
-
-    s = requests.Session()
-    try:
-        host = (urlparse(url).hostname or "").lower()
-    except Exception:
-        host = ""
-    if host in ("localhost", "127.0.0.1"):
-        s.trust_env = False
-    return s
+app.include_router(chat_router)
 
 
 class RegisterRequest(BaseModel):
@@ -152,24 +154,6 @@ class RegisterResponse(BaseModel):
     user_id: Optional[int] = None
 
 
-def _try_extract_user_id_from_jwt(token: str | None) -> Optional[int]:
-    if not isinstance(token, str) or not token.strip():
-        return None
-    parts = token.split(".")
-    if len(parts) < 2:
-        return None
-    payload_b64 = parts[1]
-    # base64url padding
-    payload_b64 += "=" * (-len(payload_b64) % 4)
-    try:
-        payload_raw = base64.urlsafe_b64decode(payload_b64.encode("utf-8"))
-        payload = json.loads(payload_raw.decode("utf-8"))
-    except Exception:
-        return None
-    v = payload.get("user_id") if isinstance(payload, dict) else None
-    return v if isinstance(v, int) else None
-
-
 def _try_persist_user_screenshot_to_learning_db(
     *,
     user_id: Optional[int],
@@ -178,565 +162,14 @@ def _try_persist_user_screenshot_to_learning_db(
     screenshot_ts: int,
     source_file: Optional[str],
 ) -> Optional[int]:
-    """把截图元数据写入 Learning_DB（MySQL）。失败时返回 None，不影响主流程。"""
-
-    if os.getenv("LEARNING_DB_DISABLE") == "1":
-        return None
-
-    base_url = _learning_db_api_base_url()
-    url = f"{base_url}/user-screenshots"
-
-    # DB 字段 image_path 最大 100，尽量存相对路径
-    try:
-        rel_image_path = os.path.relpath(image_path, project_root)
-    except Exception:
-        rel_image_path = os.path.basename(image_path)
-
-    upload_date = datetime.fromtimestamp(int(screenshot_ts)).date().isoformat()
-
-    vlm_analysis_obj: Dict[str, Any] = {
-        "source_file": source_file,
-        "screenshot_timestamp": screenshot_ts,
-        "image_path": rel_image_path,
-        "analysis": analysis_payload,
-    }
-    vlm_analysis_txt = json.dumps(vlm_analysis_obj, ensure_ascii=False)
-
-    body: Dict[str, Any] = {
-        "user_id": user_id,
-        "image_path": rel_image_path[:100],
-        "vlm_analysis": vlm_analysis_txt,
-        "upload_date": upload_date,
-    }
-
-    def _post(payload: Dict[str, Any]) -> requests.Response:
-        with _requests_session_for_url(url) as session:
-            return session.post(url, json=payload, timeout=10)
-
-    try:
-        resp = _post(body)
-        if 200 <= resp.status_code < 300:
-            data = resp.json()
-            if isinstance(data, dict) and isinstance(data.get("id"), int):
-                return data["id"]
-            return None
-
-        # 外键 user_id 不存在时（1452），降级重试：去掉 user_id 以 NULL 写入
-        try:
-            txt = (resp.text or "").lower()
-        except Exception:
-            txt = ""
-
-        if os.getenv("LEARNING_DB_VERBOSE") == "1":
-            try:
-                print("[Learning_DB] persist user_screenshot failed", resp.status_code, (resp.text or "")[:500])
-            except Exception:
-                pass
-
-        if body.get("user_id") is not None and (
-            "foreign key constraint fails" in txt
-            or "fk_userscreenshots_userinformation" in txt
-            or "cannot add or update a child row" in txt
-        ):
-            body2 = dict(body)
-            body2["user_id"] = None
-            resp2 = _post(body2)
-            if 200 <= resp2.status_code < 300:
-                data2 = resp2.json()
-                if isinstance(data2, dict) and isinstance(data2.get("id"), int):
-                    return data2["id"]
-        return None
-    except Exception:
-        return None
-
-
-def _truncate_str(value: Any, max_len: int) -> str:
-    if value is None:
-        return ""
-    try:
-        s = str(value)
-    except Exception:
-        return ""
-    s = s.strip()
-    if max_len > 0:
-        return s[:max_len]
-    return s
-
-
-def _to_int_or_none(value: Any) -> Optional[int]:
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    try:
-        s = str(value).strip()
-        if not s:
-            return None
-        return int(s)
-    except Exception:
-        return None
-
-
-def _relpath_for_db(path_value: Any, *, max_len: int = 100) -> str:
-    """把磁盘路径压缩为适合 DB 字段（尽量相对路径 + 截断）。"""
-
-    if not isinstance(path_value, str):
-        return ""
-
-    raw = path_value.strip()
-    if not raw:
-        return ""
-
-    # DB 里只存路径字符串，不强制存在；尽量用相对路径避免超过 100。
-    try:
-        if os.path.isabs(raw):
-            rel = os.path.relpath(raw, project_root)
-        else:
-            rel = os.path.relpath(os.path.join(project_root, raw.replace("/", os.sep)), project_root)
-        rel = rel.replace(os.sep, "/")
-    except Exception:
-        rel = os.path.basename(raw)
-
-    return rel[:max_len]
-
-
-def _learning_db_elite_ideas_enabled() -> bool:
-    if os.getenv("LEARNING_DB_DISABLE") == "1":
-        return False
-    if os.getenv("LEARNING_DB_ELITE_IDEAS_DISABLE") == "1":
-        return False
-    return True
-
-
-def _learning_db_elite_ideas_timeout_secs() -> float:
-    for k in ("LEARNING_DB_ELITE_IDEAS_TIMEOUT_SECS", "LEARNING_DB_TIMEOUT_SECS"):
-        v = str(os.getenv(k, "")).strip()
-        if not v:
-            continue
-        try:
-            t = float(v)
-            if t > 0:
-                return t
-        except Exception:
-            pass
-    return 10.0
-
-
-_LEARNING_DB_ELITE_IDEAS_PERSIST_LOCK = threading.Lock()
-
-
-def _learning_db_elite_ideas_persist_index_path() -> str:
-    # 与 Elite Ideas 落盘目录同级，避免额外配置
-    d = os.path.join(project_root, "data", "elite_ideas")
-    os.makedirs(d, exist_ok=True)
-    return os.path.join(d, "learning_db_persist_index.json")
-
-
-def _load_learning_db_persist_index() -> Dict[str, Any]:
-    path = _learning_db_elite_ideas_persist_index_path()
-    try:
-        if not os.path.exists(path):
-            return {}
-        with open(path, "r", encoding="utf-8") as f:
-            obj = json.load(f)
-        return obj if isinstance(obj, dict) else {}
-    except Exception:
-        return {}
-
-
-def _atomic_write_json(path: str, obj: Dict[str, Any]) -> None:
-    # best-effort atomic write: write temp then replace
-    try:
-        parent = os.path.dirname(path)
-        os.makedirs(parent, exist_ok=True)
-    except Exception:
-        pass
-
-    tmp_path = None
-    try:
-        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=os.path.dirname(path) or None)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, path)
-        tmp_path = None
-    finally:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except Exception:
-                pass
-
-
-def _hash_json_obj(obj: Any) -> str:
-    try:
-        raw = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    except Exception:
-        raw = str(obj).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
-
-
-def _normalize_elite_ideas_payload_for_db(*, payload: Dict[str, Any], source_path: str) -> Dict[str, Any]:
-    """只保留 DB 相关字段，生成稳定可 hash 的结构（用于幂等 key）。"""
-
-    cards_raw = payload.get("elite_idea_cards")
-    cases_raw = payload.get("elite_idea_cases")
-    resources_raw = payload.get("external_resources")
-
-    cards: list[dict] = []
-    if isinstance(cards_raw, list):
-        for i, c in enumerate(cards_raw):
-            if not isinstance(c, dict):
-                continue
-            idx = _to_int_or_none(c.get("card_index"))
-            if idx is None:
-                idx = i
-            cards.append(
-                {
-                    "card_index": idx,
-                    "daily_brief_id": _to_int_or_none(c.get("daily_brief_id")),
-                    "origin_concept": _truncate_str(c.get("origin_concept", ""), 100),
-                    "meta_idea_name": _truncate_str(c.get("meta_idea_name", ""), 100),
-                    "meta_explanation": _truncate_str(c.get("meta_explanation", ""), 100),
-                    "create_at": _truncate_str(c.get("create_at", ""), 64),
-                }
-            )
-    cards.sort(key=lambda x: int(x.get("card_index") or 0))
-
-    cases: list[dict] = []
-    if isinstance(cases_raw, list):
-        for c in cases_raw:
-            if not isinstance(c, dict):
-                continue
-            cases.append(
-                {
-                    "card_index": _to_int_or_none(c.get("card_index")),
-                    "case_title": _truncate_str(c.get("case_title", ""), 100),
-                    "case_content": _truncate_str(c.get("case_content", ""), 100),
-                    "image_path": _relpath_for_db(c.get("image_path", ""), max_len=100),
-                    "query_rewrite": _truncate_str(c.get("query_rewrite", ""), 10000),
-                }
-            )
-
-    resources: list[dict] = []
-    if isinstance(resources_raw, list):
-        for r in resources_raw:
-            if not isinstance(r, dict):
-                continue
-            resources.append(
-                {
-                    "card_index": _to_int_or_none(r.get("card_index")),
-                    "title": _truncate_str(r.get("title", ""), 100),
-                    "url": _truncate_str(r.get("url", ""), 100),
-                    "LLM_context": _truncate_str(r.get("LLM_context", ""), 10000),
-                    "source": _truncate_str(r.get("source", ""), 100),
-                }
-            )
-
-    # 尽量用相对路径做归因，但不强依赖
-    try:
-        rel_source = os.path.relpath(source_path, project_root).replace(os.sep, "/")
-    except Exception:
-        rel_source = os.path.basename(source_path)
-
-    return {"source": rel_source, "cards": cards, "cases": cases, "resources": resources}
-
-
-def _resolve_card_id_for_child(
-    *,
-    index_hint: Any,
-    direct_id_hint: Any,
-    idx_to_db_id: Dict[int, int],
-    fallback_card_id: Optional[int],
-) -> Optional[int]:
-    """为 case/resource 解析外键 card_id/meta_id。
-
-    - 优先用 card_index（0/1）映射到新插入的 card.id
-    - 其次尝试 meta_id/card_id（若它是 0/1 或 1/2 这种 index）
-    - 最后仅在只有 1 张卡时才 fallback
-    """
-
-    idx = _to_int_or_none(index_hint)
-    if idx is not None:
-        if idx in idx_to_db_id:
-            return idx_to_db_id[idx]
-        if (idx - 1) in idx_to_db_id:
-            return idx_to_db_id[idx - 1]
-
-    did = _to_int_or_none(direct_id_hint)
-    if did is not None:
-        if did in idx_to_db_id:
-            return idx_to_db_id[did]
-        if (did - 1) in idx_to_db_id:
-            return idx_to_db_id[did - 1]
-
-    return fallback_card_id
-
-
-def _try_persist_elite_ideas_file_to_learning_db(*, elite_ideas_json_path: str) -> None:
-    """把落盘的 Elite Ideas（*_elite_ideas_db.json）写入 Learning_DB。
-
-    约束：best-effort（失败不抛出异常、不影响主流程）。
-    只写入 DB 存在的列；对超长字段做截断；先写 card 拿到 id，再写 case/resource 回填外键。
-    """
-
-    if not _learning_db_elite_ideas_enabled():
-        return
-
-    p = str(elite_ideas_json_path or "").strip()
-    if not p:
-        return
-
-    if not os.path.exists(p) or not os.path.isfile(p):
-        return
-
-    try:
-        with open(p, "r", encoding="utf-8") as f:
-            payload = json.load(f)
-    except Exception:
-        return
-
-    if not isinstance(payload, dict):
-        return
-
-    normalized = _normalize_elite_ideas_payload_for_db(payload=payload, source_path=p)
-    persist_key = _hash_json_obj(normalized)
-
-    # 幂等：同一份 payload 只入库一次（可续写，避免重复）
-    with _LEARNING_DB_ELITE_IDEAS_PERSIST_LOCK:
-        index = _load_learning_db_persist_index()
-        entry = index.get(persist_key)
-        if isinstance(entry, dict) and entry.get("status") == "done":
-            return
-
-        if not isinstance(entry, dict):
-            entry = {
-                "status": "partial",
-                "created_at": datetime.utcnow().isoformat() + "Z",
-                "source": normalized.get("source"),
-                "cards": {},
-                "cases_done": [],
-                "resources_done": [],
-            }
-            index[persist_key] = entry
-            _atomic_write_json(_learning_db_elite_ideas_persist_index_path(), index)
-
-    cards = payload.get("elite_idea_cards")
-    cases = payload.get("elite_idea_cases")
-    resources = payload.get("external_resources")
-
-    if not isinstance(cards, list):
-        cards = []
-    if not isinstance(cases, list):
-        cases = []
-    if not isinstance(resources, list):
-        resources = []
-
-    base_url = _learning_db_api_base_url()
-    url_cards = f"{base_url}/elite-idea-cards"
-    url_cases = f"{base_url}/elite-idea-cases"
-    url_resources = f"{base_url}/external-resources"
-    timeout = _learning_db_elite_ideas_timeout_secs()
-
-    def _post(url: str, body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        with _requests_session_for_url(url) as session:
-            resp = session.post(url, json=body, timeout=timeout)
-        if not (200 <= resp.status_code < 300):
-            if os.getenv("LEARNING_DB_VERBOSE") == "1":
-                try:
-                    print("[Learning_DB] persist elite_ideas failed", url, resp.status_code, (resp.text or "")[:500])
-                except Exception:
-                    pass
-            return None
-        try:
-            data = resp.json()
-        except Exception:
-            return None
-        return data if isinstance(data, dict) else None
-
-    idx_to_db_id: Dict[int, int] = {}
-    fallback_card_id: Optional[int] = None
-
-    # 从索引恢复已插入的 cards（用于续写/避免重复）
-    try:
-        cards_map = entry.get("cards") if isinstance(entry, dict) else None
-        if isinstance(cards_map, dict):
-            for k, v in cards_map.items():
-                ki = _to_int_or_none(k)
-                vi = _to_int_or_none(v)
-                if ki is not None and vi is not None:
-                    idx_to_db_id[ki] = vi
-            if len(idx_to_db_id) == 1:
-                fallback_card_id = list(idx_to_db_id.values())[0]
-    except Exception:
-        pass
-
-    # 1) insert cards
-    for i, c in enumerate([x for x in cards if isinstance(x, dict)]):
-        daily_brief_id = _to_int_or_none(c.get("daily_brief_id"))
-        idx = _to_int_or_none(c.get("card_index"))
-        if idx is None:
-            idx = i
-
-        # 幂等：card 已插入则跳过
-        if idx in idx_to_db_id:
-            continue
-
-        body = {
-            "daily_brief_id": daily_brief_id,
-            "origin_concept": _truncate_str(c.get("origin_concept", ""), 100),
-            "meta_idea_name": _truncate_str(c.get("meta_idea_name", ""), 100),
-            "meta_explanation": _truncate_str(c.get("meta_explanation", ""), 100),
-            "create_at": _truncate_str(c.get("create_at", ""), 64) or datetime.utcnow().isoformat(),
-        }
-        try:
-            data = _post(url_cards, body)
-        except Exception:
-            data = None
-        if not isinstance(data, dict):
-            continue
-        db_id = _to_int_or_none(data.get("id"))
-        if db_id is None:
-            continue
-        idx_to_db_id[idx] = db_id
-        if fallback_card_id is None:
-            fallback_card_id = db_id
-
-        # 及时落盘索引，避免崩溃后重复插 card
-        with _LEARNING_DB_ELITE_IDEAS_PERSIST_LOCK:
-            index = _load_learning_db_persist_index()
-            e = index.get(persist_key)
-            if isinstance(e, dict):
-                cards_map = e.get("cards")
-                if not isinstance(cards_map, dict):
-                    cards_map = {}
-                    e["cards"] = cards_map
-                cards_map[str(idx)] = db_id
-                index[persist_key] = e
-                _atomic_write_json(_learning_db_elite_ideas_persist_index_path(), index)
-
-    # 2) insert cases
-    cases_done: set[str] = set()
-    try:
-        raw_done = entry.get("cases_done") if isinstance(entry, dict) else None
-        if isinstance(raw_done, list):
-            for x in raw_done:
-                if isinstance(x, str) and x:
-                    cases_done.add(x)
-    except Exception:
-        pass
-
-    for case in [x for x in cases if isinstance(x, dict)]:
-        meta_id = _resolve_card_id_for_child(
-            index_hint=case.get("card_index"),
-            direct_id_hint=case.get("meta_id"),
-            idx_to_db_id=idx_to_db_id,
-            fallback_card_id=fallback_card_id if len(idx_to_db_id) == 1 else None,
-        )
-        if meta_id is None:
-            continue
-
-        body = {
-            "meta_id": meta_id,
-            "case_title": _truncate_str(case.get("case_title", ""), 100),
-            "case_content": _truncate_str(case.get("case_content", ""), 100),
-            "image_path": _relpath_for_db(case.get("image_path", ""), max_len=100),
-            "query_rewrite": _truncate_str(case.get("query_rewrite", ""), 10000),
-        }
-
-        case_key = _hash_json_obj({"meta_id": meta_id, **body})
-        if case_key in cases_done:
-            continue
-
-        try:
-            data = _post(url_cases, body)
-            if isinstance(data, dict) and _to_int_or_none(data.get("id")) is not None:
-                cases_done.add(case_key)
-                with _LEARNING_DB_ELITE_IDEAS_PERSIST_LOCK:
-                    index = _load_learning_db_persist_index()
-                    e = index.get(persist_key)
-                    if isinstance(e, dict):
-                        e["cases_done"] = sorted(cases_done)
-                        index[persist_key] = e
-                        _atomic_write_json(_learning_db_elite_ideas_persist_index_path(), index)
-        except Exception:
-            pass
-
-    # 3) insert external resources
-    resources_done: set[str] = set()
-    try:
-        raw_done = entry.get("resources_done") if isinstance(entry, dict) else None
-        if isinstance(raw_done, list):
-            for x in raw_done:
-                if isinstance(x, str) and x:
-                    resources_done.add(x)
-    except Exception:
-        pass
-
-    for r in [x for x in resources if isinstance(x, dict)]:
-        card_id = _resolve_card_id_for_child(
-            index_hint=r.get("card_index"),
-            direct_id_hint=r.get("card_id"),
-            idx_to_db_id=idx_to_db_id,
-            fallback_card_id=fallback_card_id if len(idx_to_db_id) == 1 else None,
-        )
-        if card_id is None:
-            continue
-
-        body = {
-            "card_id": card_id,
-            "title": _truncate_str(r.get("title", ""), 100),
-            "url": _truncate_str(r.get("url", ""), 100),
-            "LLM_context": _truncate_str(r.get("LLM_context", ""), 10000),
-            "source": _truncate_str(r.get("source", ""), 100),
-        }
-
-        res_key = _hash_json_obj({"card_id": card_id, **body})
-        if res_key in resources_done:
-            continue
-
-        try:
-            data = _post(url_resources, body)
-            if isinstance(data, dict) and _to_int_or_none(data.get("id")) is not None:
-                resources_done.add(res_key)
-                with _LEARNING_DB_ELITE_IDEAS_PERSIST_LOCK:
-                    index = _load_learning_db_persist_index()
-                    e = index.get(persist_key)
-                    if isinstance(e, dict):
-                        e["resources_done"] = sorted(resources_done)
-                        index[persist_key] = e
-                        _atomic_write_json(_learning_db_elite_ideas_persist_index_path(), index)
-        except Exception:
-            pass
-
-    # 若 cards 已写入且所有 case/resource 都已标记完成，则标记 done
-    try:
-        expected_card_indices: set[int] = set()
-        for c in normalized.get("cards", []) if isinstance(normalized, dict) else []:
-            if isinstance(c, dict):
-                ci = _to_int_or_none(c.get("card_index"))
-                if ci is not None:
-                    expected_card_indices.add(ci)
-        cards_complete = expected_card_indices.issubset(set(idx_to_db_id.keys())) and len(expected_card_indices) > 0
-
-        expected_cases = [x for x in (normalized.get("cases") or []) if isinstance(x, dict)] if isinstance(normalized, dict) else []
-        expected_resources = [x for x in (normalized.get("resources") or []) if isinstance(x, dict)] if isinstance(normalized, dict) else []
-        # 只要 case/resource 数组为空，就认为完成；否则以 done 集合大小为准
-        cases_complete = (len(expected_cases) == 0) or (len(cases_done) >= len(expected_cases))
-        resources_complete = (len(expected_resources) == 0) or (len(resources_done) >= len(expected_resources))
-
-        if cards_complete and cases_complete and resources_complete:
-            with _LEARNING_DB_ELITE_IDEAS_PERSIST_LOCK:
-                index = _load_learning_db_persist_index()
-                e = index.get(persist_key)
-                if isinstance(e, dict):
-                    e["status"] = "done"
-                    e["done_at"] = datetime.utcnow().isoformat() + "Z"
-                    index[persist_key] = e
-                    _atomic_write_json(_learning_db_elite_ideas_persist_index_path(), index)
-    except Exception:
-        pass
+    return _persist_user_screenshot(
+        user_id=user_id,
+        image_path=image_path,
+        analysis_payload=analysis_payload,
+        screenshot_ts=screenshot_ts,
+        source_file=source_file,
+        project_root=project_root,
+    )
 
 
 @app.post("/register", response_model=RegisterResponse)
@@ -800,7 +233,7 @@ def _kt_create_response(code: int, message: str, data: Any = None, error: str | 
 
 # ===== Knowledge Tree (RAG QA) 会话缓存 =====
 _KT_SESSION_LOCK = threading.Lock()
-_KT_QA_SESSIONS: "OrderedDict[str, Any]" = OrderedDict()
+_KT_QA_SESSIONS: "OrderedDict[tuple, Any]" = OrderedDict()
 
 
 def _kt_get_max_sessions() -> int:
@@ -816,15 +249,22 @@ def _kt_get_chroma_path() -> str:
     return str(os.getenv("KNOWLEDGE_TREE_CHROMA_PATH", "./chroma_db")).strip() or "./chroma_db"
 
 
-def _kt_get_or_create_session(session_id: str):
+def _kt_normalize_node_path(path: Any) -> str:
+    if isinstance(path, (list, tuple)):
+        return " > ".join(str(item).strip() for item in path if str(item).strip())
+    return str(path or "").strip()
+
+
+def _kt_get_or_create_session(session_id: str, user_id=None, tree_id=None, map_id=None):
     session_id = (session_id or "").strip()
     if not session_id:
         raise ValueError("sessionId 不能为空")
 
+    key = (user_id, str(tree_id or "").strip(), map_id, session_id)
     with _KT_SESSION_LOCK:
-        existing = _KT_QA_SESSIONS.get(session_id)
+        existing = _KT_QA_SESSIONS.get(key)
         if existing is not None:
-            _KT_QA_SESSIONS.move_to_end(session_id)
+            _KT_QA_SESSIONS.move_to_end(key)
             return existing
 
         try:
@@ -832,9 +272,17 @@ def _kt_get_or_create_session(session_id: str):
         except Exception as e:
             raise RuntimeError(f"导入 knowledge_tree 失败: {e}")
 
-        qa_system = create_qa_system(chroma_path=_kt_get_chroma_path())
-        _KT_QA_SESSIONS[session_id] = qa_system
-        _KT_QA_SESSIONS.move_to_end(session_id)
+        qa_system = create_qa_system(chroma_path=_kt_get_chroma_path(), owned=user_id is not None)
+        if os.getenv("KNOWLEDGE_TREE_HYDRATE_TRAJECTORY", "1") == "1":
+            try:
+                previous_questions = _load_recent_knowledge_questions(session_id, limit=10, user_id=user_id, tree_id=tree_id, map_id=map_id, store=QUESTION_JOBS)
+                if previous_questions:
+                    qa_system.restore_conversation_history(previous_questions)
+            except Exception:
+                # 轨迹库不可用时继续使用热会话和当前知识树，不阻断问答。
+                pass
+        _KT_QA_SESSIONS[key] = qa_system
+        _KT_QA_SESSIONS.move_to_end(key)
 
         # LRU 淘汰
         max_sessions = _kt_get_max_sessions()
@@ -847,9 +295,18 @@ def _kt_get_or_create_session(session_id: str):
 class KnowledgeTreeQARequest(BaseModel):
     session_id: str = Field(..., alias="sessionId")
     query: str
+    client_request_id: Optional[str] = Field(default=None, alias="requestId", min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    user_id: Optional[int] = Field(default=None, alias="userId", ge=1)
+    tree_id: Optional[str] = Field(default=None, alias="treeId")
+    map_id: Optional[int] = Field(default=None, alias="mapId", ge=1)
+    source: Optional[str] = None
+    node_id: Optional[str] = Field(default=None, alias="nodeId")
+    node_path: Optional[list[str] | str] = Field(default=None, alias="nodePath")
+    node_title: Optional[str] = Field(default=None, alias="nodeTitle")
     n_learning_results: int = Field(default=3, ge=1, le=10, alias="nLearningResults")
     n_qa_results: int = Field(default=5, ge=1, le=10, alias="nQaResults")
     save_analysis: bool = Field(default=True, alias="saveAnalysis")
+    defer_analysis: bool = Field(default=True, alias="deferAnalysis")
     include_history: bool = Field(default=False, alias="includeHistory")
     debug: bool = Field(default=False, description="是否返回详细错误（仅用于排障）")
 
@@ -858,16 +315,33 @@ class KnowledgeTreeQARequest(BaseModel):
 
 
 class KnowledgeTreeHistoryRequest(BaseModel):
+    map_id: Optional[int] = Field(default=None, alias="mapId", ge=1)
     session_id: str = Field(..., alias="sessionId")
+    user_id: Optional[int] = Field(default=None, alias="userId", ge=1)
+    tree_id: Optional[str] = Field(default=None, alias="treeId")
 
     class Config:
         populate_by_name = True
 
 
+class KnowledgeTreeChatHistoryRequest(KnowledgeTreeHistoryRequest):
+    user_id: int = Field(..., alias="userId", ge=1)
+    tree_id: str = Field(..., alias="treeId", min_length=1)
+    node_id: str = Field(..., alias="nodeId", min_length=1)
+    limit: int = Field(default=50, ge=1, le=100)
+    before: Optional[str] = Field(default=None, max_length=256)
+
+
+class KnowledgeTreeChatClearRequest(KnowledgeTreeChatHistoryRequest):
+    clear_id: str = Field(..., alias="clearId", min_length=1, max_length=64)
+    request_ids: List[str] = Field(..., alias="requestIds")
+
+
 class KnowledgeTreeIngestTreeRequest(BaseModel):
-    # 二选一：直接传 tree，或传 jobId 从 /v1/pdf/jobs/{job_id}/result 的内存结果取
+    # 二选一：直接传 tree，或按原账号从持久 PDF 作业取结果。
     tree: Optional[Dict[str, Any]] = None
     job_id: Optional[str] = Field(default=None, alias="jobId")
+    user_id: Optional[int] = Field(default=None, alias="userId", ge=1)
     collection: str = Field(default="concepts")
     source: str = Field(default="knowledge_tree")
     debug: bool = Field(default=False, description="是否返回详细错误（仅用于排障）")
@@ -876,55 +350,15 @@ class KnowledgeTreeIngestTreeRequest(BaseModel):
         populate_by_name = True
 
 
-def _kt_flatten_tree_to_docs(tree: Dict[str, Any]) -> tuple[list[str], list[dict], list[str]]:
-    """把 TreeRoot JSON 扁平化为 (documents, metadatas, ids_suffixes)。"""
+class KnowledgeTreeDocumentsAddRequest(BaseModel):
+    """兼容旧移动端文档入库协议，统一落到 8001 的 Chroma 实例。"""
 
-    if not isinstance(tree, dict):
-        raise ValueError("tree 必须是对象")
+    documents: List[str]
+    metadatas: Optional[List[Dict[str, Any]]] = None
+    ids: Optional[List[str]] = None
+    collection: str = "concepts"
 
-    root_id = str(tree.get("id", "root")).strip() or "root"
-    root_title = str(tree.get("title", "")).strip()
 
-    documents: list[str] = []
-    metadatas: list[dict] = []
-    id_suffixes: list[str] = []
-    ingested_at = datetime.utcnow().isoformat() + "Z"
-
-    def walk(node: Dict[str, Any], path_titles: list[str], depth: int):
-        if not isinstance(node, dict):
-            return
-        node_id = str(node.get("id", "")).strip()
-        title = str(node.get("title", "")).strip()
-        content = str(node.get("content", "")).strip()
-        related = node.get("relatedNodeId")
-        related = None if related in ("", "null", "None") else related
-
-        if node_id and title:
-            path_str = " > ".join([t for t in path_titles if t])
-            doc = f"标题：{title}\n路径：{path_str}\n内容：{content}".strip()
-            documents.append(doc)
-            metadatas.append(
-                {
-                    "rootId": root_id,
-                    "rootTitle": root_title,
-                    "nodeId": node_id,
-                    "title": title,
-                    "relatedNodeId": related,
-                    "path": path_str,
-                    "depth": depth,
-                    "ingestedAt": ingested_at,
-                }
-            )
-            id_suffixes.append(node_id)
-
-        children = node.get("children") or []
-        if isinstance(children, list):
-            for ch in children:
-                if isinstance(ch, dict):
-                    walk(ch, path_titles + [str(ch.get("title", "")).strip()], depth + 1)
-
-    walk(tree, [root_title], 0)
-    return documents, metadatas, id_suffixes
 
 
 # Elite Ideas 落盘目录（使用绝对路径，避免启动 cwd 不同导致读写不一致）
@@ -1049,6 +483,106 @@ def _elite_ideas_image_data_url(image_path: Any) -> str:
     return f"data:{mime};base64,{b64}"
 
 
+def _persist_owned_elite_file(path: str, user_id: int) -> None:
+    try:
+        persist_owned_file(path, user_id, _elite_ideas_image_data_url, _elite_ideas_image_url)
+    except Exception as error:
+        print("[elite_history] retained pending archive", os.path.basename(path), type(error).__name__)
+
+
+@app.on_event("startup")
+async def _start_elite_history_replay():
+    pdf_tasks = {}
+    derivative_tasks = {}
+    async def replay_loop():
+        recovery_round = 0
+        while True:
+            try:
+                # Recover accepted PDF jobs after restart, with at most two recovery calls in flight.
+                for job_id, task in list(pdf_tasks.items()):
+                    if task.done():
+                        try:
+                            task.result()
+                        except Exception as error:
+                            print("[pdf_jobs] retained input", job_id, type(error).__name__)
+                        del pdf_tasks[job_id]
+                for key, task in list(derivative_tasks.items()):
+                    if task.done():
+                        try:
+                            task.result()
+                        except Exception as error:
+                            print("[pdf_derivatives] retained input", key, type(error).__name__)
+                        del derivative_tasks[key]
+                pending = [("tree", job_id) for job_id in await asyncio.to_thread(PDF_JOBS.pending_ids)]
+                pending += [("handout", job_id) for job_id in await asyncio.to_thread(PDF_DERIVATIVES.inputs.pending_ids)]
+                pending += [("brief", job_id) for job_id in await asyncio.to_thread(PDF_DERIVATIVES.pending_briefs)]
+                # Rotate priorities so a sustained tree backlog cannot starve accepted derivatives.
+                kinds = ("tree", "handout", "brief")
+                priorities = kinds[recovery_round % 3:] + kinds[:recovery_round % 3]
+                recovery_round += 1
+                for kind, job_id in sorted(pending, key=lambda item: priorities.index(item[0])):
+                    if kind == "tree":
+                        if job_id not in pdf_tasks and len(pdf_tasks) + len(derivative_tasks) < 2:
+                            pdf_tasks[job_id] = asyncio.create_task(asyncio.to_thread(_run_knowledge_tree_job, job_id))
+                        continue
+                    key = (kind, job_id)
+                    if key not in derivative_tasks and len(pdf_tasks) + len(derivative_tasks) < 2:
+                        run_job = _run_handout_job if kind == "handout" else _run_pdf_brief_job
+                        derivative_tasks[key] = asyncio.create_task(asyncio.to_thread(run_job, job_id))
+                results = await asyncio.gather(
+                    asyncio.to_thread(replay_owned_files, ELITE_IDEAS_DIR, _elite_ideas_image_data_url, _elite_ideas_image_url),
+                    asyncio.to_thread(replay_link_archives, project_root),
+                    asyncio.to_thread(replay_photo_archives, project_root),
+                    asyncio.to_thread(replay_pdf_history, PDF_JOBS),
+                    asyncio.to_thread(PDF_DERIVATIVES.replay, _build_daily_brief_create_payload, handout_to_markdown), return_exceptions=True)
+                for result in results:
+                    if isinstance(result, Exception):
+                        print("[learning_history] replay will retry", type(result).__name__)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                print("[elite_history] replay will retry", type(error).__name__)
+            await asyncio.sleep(30)
+    app.state.elite_history_replay = asyncio.create_task(replay_loop())
+
+
+@app.on_event("shutdown")
+async def _stop_elite_history_replay():
+    task = getattr(app.state, "elite_history_replay", None)
+    if task is not None:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+@app.on_event("startup")
+async def _start_knowledge_index_replay():
+    consumer = KnowledgeIndexConsumer(_kt_get_chroma_path())
+    async def replay_loop():
+        while True:
+            try:
+                await asyncio.to_thread(consumer.run_once)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                print("[knowledge_index] replay will retry", type(error).__name__)
+            await asyncio.sleep(30)
+    app.state.knowledge_index_replay = asyncio.create_task(replay_loop())
+
+
+@app.on_event("shutdown")
+async def _stop_knowledge_index_replay():
+    task = getattr(app.state, "knowledge_index_replay", None)
+    if task is not None:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
 def _bg_generate_elite_ideas_from_handout(handout_path: str):
     """后台任务：handout 落盘后自动生成 Elite Ideas。"""
     try:
@@ -1076,9 +610,19 @@ def _bg_generate_elite_ideas_from_handout(handout_path: str):
         print("[auto_elite_ideas] error=", str(e), "handout=", handout_path)
 
 
-# ===== 知识树异步 Job 内存存储 =====
-# JOBS[job_id] = { status, progress, result, error, created_at }
-JOBS: Dict[str, Dict[str, Any]] = {}
+# ===== 知识树异步 Job 持久存储 =====
+PDF_JOBS = PdfJobStore(os.path.join(project_root, "data", "pdf_jobs"))
+PDF_DERIVATIVES = PdfDerivativeStore(os.path.join(project_root, "data"))
+
+
+def _run_handout_job(job_id):
+    return PDF_DERIVATIVES.run_handout(job_id, process_pdf_to_handout, handout_to_markdown)
+
+
+def _run_pdf_brief_job(job_id):
+    response = PDF_DERIVATIVES.run_brief(job_id, process_handout_to_daily_brief_for_db, to_minimal_daily_brief_response)
+    PDF_DERIVATIVES.try_deliver_brief(job_id, _build_daily_brief_create_payload)
+    return response
 
 
 class JobCreateResp(BaseModel):
@@ -1092,22 +636,13 @@ class JobStatusResp(BaseModel):
     error: Optional[str] = None
 
 
-def _set_job(job_id: str, **kwargs):
-    j = JOBS.get(job_id)
-    if j:
-        j.update(kwargs)
-
-
-def _run_knowledge_tree_job(job_id: str, pdf_bytes: bytes, filename: str):
-    """后台任务：执行知识树生成 pipeline，结果写入 JOBS"""
+def _run_knowledge_tree_job(job_id: str):
+    """Run the existing tree generator from a durable, verified input."""
     try:
-        _set_job(job_id, status="extracting", progress=0.05)
-        # 核心处理（内部已包含 outline→enrich 两步 LLM）
-        _set_job(job_id, status="llm", progress=0.30)
-        result = process_bytes_to_knowledge_tree(pdf_bytes, filename=filename)
-        _set_job(job_id, status="done", progress=1.0, result=result["tree"])
+        PDF_JOBS.run(job_id, process_bytes_to_knowledge_tree)
     except Exception as e:
-        _set_job(job_id, status="error", progress=1.0, error=str(e))
+        print("[pdf_jobs] retained input for retry", job_id, type(e).__name__)
+    try_deliver_pdf_tree(PDF_JOBS, job_id)
 
 
 # ===== 数据模型定义 =====
@@ -1133,17 +668,6 @@ class RecommendRequest(BaseModel):
 class QueryRewriteRequest(BaseModel):
     history: List[Dict[str, str]]  # [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]
     current_query: str
-
-
-class ChatRequest(BaseModel):
-    user_id: str
-    message: str
-    system_prompt: str = None  # 可选的系统提示词
-
-
-class ChatHistoryRequest(BaseModel):
-    user_id: str
-    limit: int = None  # 限制返回的消息数量
 
 
 class DailyBriefingRequest(BaseModel):
@@ -1191,6 +715,7 @@ class SparkLinkBriefRequest(BaseModel):
     mock: bool = Field(False, description="True 则不调用 LLM，用 mock 内容联调")
     save_to_file: bool = Field(True, description="是否落盘到 data/daily_briefs")
     force_regen: bool = Field(False, description="True 则忽略已有 sparklink_brief 缓存，强制重新生成")
+    client_request_id: Optional[str] = Field(None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 class EliteIdeaCardDbResponse(BaseModel):
@@ -1207,10 +732,8 @@ async def process_pdf(file: UploadFile = File(...)):
     """上传 PDF 文件 -> 返回 卡片 JSON（逻辑委托给 skill.ai_handlers）"""
     start_time = time.time()
 
-    file_path = os.path.join(UPLOAD_DIR, file.filename)
     try:
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        file_path = save_upload(file.file, file.filename, UPLOAD_DIR)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"文件上传失败: {e}")
 
@@ -1225,6 +748,11 @@ async def process_pdf(file: UploadFile = File(...)):
 async def generate_handout(
     file: UploadFile = File(...),
     background_tasks: BackgroundTasks = None,
+    user_id: Optional[int] = Form(None, ge=1),
+    request_id: Optional[str] = Form(None, pattern=r"^[A-Za-z0-9_-]{1,64}$"),
+    source_file_name: Optional[str] = Form(None),
+    source_file_path: Optional[str] = Form(None),
+    source_upload_date: Optional[str] = Form(None),
 ):
     """上传 PDF 文件 -> 生成并落盘讲义（JSON + Markdown），并自动生成对应 Elite Ideas（后台任务）。
 
@@ -1232,33 +760,51 @@ async def generate_handout(
     """
     start_time = time.time()
 
-    file_path = os.path.join(UPLOAD_DIR, file.filename)
+    if user_id is not None and request_id is not None:
+        fields = (source_file_name, source_file_path, source_upload_date)
+        if any(value is not None for value in fields) and not all(value is not None for value in fields):
+            raise HTTPException(422, "Source metadata must be supplied together")
+        metadata = dict(file_name=source_file_name, file_path=source_file_path, upload_date=source_upload_date) if all(value is not None for value in fields) else None
+        try:
+            job_id = await asyncio.to_thread(PDF_DERIVATIVES.submit_handout, file.file, file.filename or "upload.pdf", user_id, request_id, metadata)
+            filename = await asyncio.to_thread(_run_handout_job, job_id)
+            return Response(status_code=204, headers={"X-Handout-Filename": filename, "X-PDF-Request-Version": "1"})
+        except PdfJobConflict as error:
+            raise HTTPException(409, str(error))
+        except ValueError as error:
+            raise HTTPException(422, str(error))
+        except Exception as error:
+            raise HTTPException(500, str(error))
+
     try:
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        filename = f"user{user_id}_{request_id or uuid.uuid4().hex}.pdf" if user_id is not None else file.filename
+        file_path = save_upload(file.file, filename, UPLOAD_DIR)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"文件上传失败: {e}")
 
     try:
-        handout_result = process_pdf_to_handout(file_path, filename=file.filename)
+        handout_result = process_pdf_to_handout(file_path, filename=filename)
 
         # 新增 handout 后，自动生成对应 elite ideas（不阻塞主请求）
         archived_at = None
         if isinstance(handout_result, dict):
             archived_at = handout_result.get("archived_at")
-        if archived_at and background_tasks is not None:
+        if archived_at and background_tasks is not None and user_id is None:
             background_tasks.add_task(_bg_generate_elite_ideas_from_handout, archived_at)
 
-        return Response(status_code=204)
+        headers = {"X-Handout-Filename": os.path.basename(archived_at)} if archived_at else {}
+        return Response(status_code=204, headers=headers)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/upload_pdf_generate_daily_brief", response_model=DailyBriefMinimalResponse)
 async def upload_pdf_generate_daily_brief(
+    response: Response,
     user_id: int = Form(...),
     source_file: Optional[str] = Form(None),
     handout_filename: Optional[str] = Form(None),
+    request_id: Optional[str] = Form(None, pattern=r"^[A-Za-z0-9_-]{1,59}$"),
 ):
     """生成每日简报（按 daily_briefs 表字段对齐，含 prompt_questions）。
 
@@ -1267,8 +813,29 @@ async def upload_pdf_generate_daily_brief(
     - 也可用 source_file 或 handout_filename 精确定位
     """
 
+    if request_id is not None:
+        try:
+            job_id = await asyncio.to_thread(PDF_DERIVATIVES.submit_brief, user_id, request_id, handout_filename, load_latest_handout_from_storage)
+            result = await asyncio.to_thread(_run_pdf_brief_job, job_id)
+            response.headers["X-PDF-Request-Version"] = "1"
+            return result
+        except PdfJobConflict as error:
+            raise HTTPException(409, str(error))
+        except ValueError as error:
+            raise HTTPException(422, str(error))
+        except FileNotFoundError as error:
+            raise HTTPException(404, str(error))
+        except Exception as error:
+            raise HTTPException(500, str(error))
+
     # 读存储讲义（默认取最新讲义，也可用 source_file/handout_filename 精确定位）
     try:
+        if handout_filename and handout_filename.startswith("user"):
+            try:
+                owned_filename(handout_filename, user_id, "_handout.json")
+            except ValueError as error:
+                raise HTTPException(422, str(error))
+            source_file = None
         handout = load_latest_handout_from_storage(
             source_file=source_file,
             handout_filename=handout_filename,
@@ -1284,6 +851,8 @@ async def upload_pdf_generate_daily_brief(
         full_payload["archived_at"] = archived_at
 
         return to_minimal_daily_brief_response(payload=full_payload)
+    except HTTPException:
+        raise
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
@@ -1297,6 +866,7 @@ async def extract_elite_ideas(
     handout_filename: Optional[str] = Form(None),
     daily_brief_id: Optional[int] = Form(None),
     force_regen: bool = Form(False),
+    user_id: Optional[int] = Form(None, ge=1),
 ):
     """从已落盘讲义提取 Elite Ideas（固定 2 条）并落盘，不返回内容。
 
@@ -1306,6 +876,12 @@ async def extract_elite_ideas(
     - 若传入 daily_brief_id，会写入到落盘 JSON 的 elite_idea_cards[*].daily_brief_id。
     """
     try:
+        if user_id is not None:
+            try:
+                owned_filename(handout_filename, user_id, "_handout.json")
+            except ValueError as error:
+                raise HTTPException(422, str(error))
+            source_file = None
         result = process_handout_to_elite_ideas(
             source_file=source_file,
             handout_filename=handout_filename,
@@ -1347,7 +923,7 @@ async def extract_elite_ideas(
                     pass
 
         # best-effort：后台落库，不影响接口返回
-        if background_tasks is not None:
+        if background_tasks is not None and user_id is None:
             try:
                 background_tasks.add_task(
                     _try_persist_elite_ideas_file_to_learning_db,
@@ -1356,7 +932,9 @@ async def extract_elite_ideas(
             except Exception:
                 pass
 
-        return Response(status_code=204)
+        if user_id is not None:
+            background_tasks.add_task(_persist_owned_elite_file, out_json_path, user_id)
+        return Response(status_code=204, headers={"X-Elite-Filename": os.path.basename(out_json_path)})
     except HTTPException:
         raise
     except Exception as e:
@@ -1364,7 +942,7 @@ async def extract_elite_ideas(
 
 
 @app.get("/get_elite_ideas")
-async def api_get_elite_ideas():
+async def api_get_elite_ideas(user_id: Optional[int] = Query(None, ge=1), filename: Optional[str] = None):
     """返回已落盘的最新一条 Elite Ideas（list 形式，长度为 0 或 1）。
 
     直接读取 data/elite_ideas 下最新修改的 *_elite_ideas_db.json。
@@ -1373,10 +951,19 @@ async def api_get_elite_ideas():
     if not os.path.isdir(ELITE_IDEAS_DIR):
         return []
 
+    if filename is not None:
+        if user_id is None:
+            raise HTTPException(422, "user_id is required for a scoped filename")
+        try:
+            owned_filename(filename, user_id, "_elite_ideas_db.json")
+        except ValueError as error:
+            raise HTTPException(422, str(error))
     candidates = [
         os.path.join(ELITE_IDEAS_DIR, fn)
         for fn in os.listdir(ELITE_IDEAS_DIR)
         if fn.endswith("_elite_ideas_db.json")
+        and (user_id is None or fn.startswith(f"user{user_id}_"))
+        and (filename is None or fn == filename)
     ]
     if not candidates:
         return []
@@ -1508,6 +1095,11 @@ async def api_get_elite_ideas():
 
         return p, complete
 
+    def scoped_response(payload, path):
+        if user_id is not None:
+            payload = scope_payload(payload, user_id, os.path.basename(path), os.path.getmtime(path))
+        return {"archived_at": path, "saved_mtime": os.path.getmtime(path), **payload}
+
     for idx, path in enumerate(candidates):
         # 最新文件可能在后台任务中“先落 JSON 后落图片”，这里做一个很短的等待重试
         retries = 3 if idx == 0 else 1
@@ -1529,14 +1121,8 @@ async def api_get_elite_ideas():
             last_payload, last_complete = hydrated, complete
             if complete:
                 created_at = _extract_created_at(hydrated, file_mtime=os.path.getmtime(path))
-                return [
-                    {
-                        "archived_at": path,
-                        "saved_mtime": os.path.getmtime(path),
-                        "created_at": created_at,
-                        **hydrated,
-                    }
-                ]
+                hydrated.setdefault("created_at", created_at)
+                return [scoped_response(hydrated, path)]
 
             if attempt < retries - 1:
                 time.sleep(sleep_s)
@@ -1552,14 +1138,8 @@ async def api_get_elite_ideas():
             payload = {}
         hydrated, _ = _hydrate_images(payload)
         created_at = _extract_created_at(hydrated, file_mtime=os.path.getmtime(candidates[0]))
-        return [
-            {
-                "archived_at": candidates[0],
-                "saved_mtime": os.path.getmtime(candidates[0]),
-                "created_at": created_at,
-                **hydrated,
-            }
-        ]
+        hydrated.setdefault("created_at", created_at)
+        return [scoped_response(hydrated, candidates[0])]
     except Exception:
         return []
 
@@ -1569,117 +1149,46 @@ async def analyze_screenshot(file: UploadFile = File(...), user_id: Optional[int
     """上传截图 -> 与本地笔记库对比，截图保存到 images/，分析结果保存到 analysis/"""
     try:
         image_bytes = await file.read()
-
-        data_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data", "data_screenshot"))
-        images_dir = os.path.join(data_root, "images")
-        analysis_dir = os.path.join(data_root, "analysis")
-        os.makedirs(images_dir, exist_ok=True)
-        os.makedirs(analysis_dir, exist_ok=True)
-
-        ts = int(time.time())
-        screenshot_datetime = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
-        base_name = os.path.splitext(file.filename)[0] if file.filename else "screenshot"
-        ext = os.path.splitext(file.filename)[1] if file.filename else ".png"
-
-        # 保存原始截图
-        image_save_path = os.path.join(images_dir, f"{ts}_{base_name}{ext}")
-        with open(image_save_path, "wb") as f:
-            f.write(image_bytes)
-        print(f"📸 截图已保存: {image_save_path}")
-
-        # 调用分析
-        result = analyze_screenshot_bytes(image_bytes)
-
-        # 保存分析结果 JSON
-        analysis_save_path = os.path.join(analysis_dir, f"{ts}_{base_name}_analysis.json")
-        with open(analysis_save_path, "w", encoding="utf-8") as f:
-            json.dump({
-                "source_file": file.filename,
-                "user_id": user_id,
-                "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "screenshot_timestamp": ts,
-                "screenshot_datetime": screenshot_datetime,
-                "image_path": image_save_path,
-                **result
-            }, f, ensure_ascii=False, indent=2)
-        print(f"📝 分析结果已保存: {analysis_save_path}")
-
-        # best-effort：写入 Learning_DB.user_screenshots
-        screenshot_db_id = _try_persist_user_screenshot_to_learning_db(
+        return await asyncio.to_thread(process_screenshot,
+            image_bytes,
+            filename=file.filename,
             user_id=user_id,
-            image_path=image_save_path,
-            analysis_payload=result,
-            screenshot_ts=ts,
-            source_file=file.filename,
+            analyzer=analyze_screenshot_bytes,
+            archive_suffix="analysis",
+            persist_callback=_try_persist_user_screenshot_to_learning_db,
+            project_root=project_root,
         )
-
-        result["image_path"] = image_save_path
-        result["analysis_archived_at"] = analysis_save_path
-        result["screenshot_timestamp"] = ts
-        result["screenshot_datetime"] = screenshot_datetime
-        if screenshot_db_id is not None:
-            result["user_screenshot_id"] = screenshot_db_id
-        return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/extract_screenshot_info")
-async def extract_screenshot_info(file: UploadFile = File(...), user_id: Optional[int] = Form(None)):
+async def extract_screenshot_info(file: UploadFile = File(...), user_id: Optional[int] = Form(None),
+                                  client_request_id: Optional[str] = Form(None), created_at: Optional[str] = Form(None)):
     """上传截图 -> 提取截图中的全部可识别信息，结果保存到 analysis/"""
     try:
         image_bytes = await file.read()
-
-        data_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data", "data_screenshot"))
-        images_dir = os.path.join(data_root, "images")
-        analysis_dir = os.path.join(data_root, "analysis")
-        os.makedirs(images_dir, exist_ok=True)
-        os.makedirs(analysis_dir, exist_ok=True)
-
-        ts = int(time.time())
-        screenshot_datetime = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
-        base_name = os.path.splitext(file.filename)[0] if file.filename else "screenshot"
-        ext = os.path.splitext(file.filename)[1] if file.filename else ".png"
-
-        # 保存原始截图
-        image_save_path = os.path.join(images_dir, f"{ts}_{base_name}{ext}")
-        with open(image_save_path, "wb") as f:
-            f.write(image_bytes)
-        print(f"📸 截图已保存: {image_save_path}")
-
-        # 调用全量信息提取
-        result = extract_all_info_from_screenshot_bytes(image_bytes)
-
-        # 保存提取结果 JSON
-        analysis_save_path = os.path.join(analysis_dir, f"{ts}_{base_name}_full_info.json")
-        with open(analysis_save_path, "w", encoding="utf-8") as f:
-            json.dump({
-                "source_file": file.filename,
-                "user_id": user_id,
-                "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "screenshot_timestamp": ts,
-                "screenshot_datetime": screenshot_datetime,
-                "image_path": image_save_path,
-                **result
-            }, f, ensure_ascii=False, indent=2)
-        print(f"📝 全量信息提取结果已保存: {analysis_save_path}")
-
-        # best-effort：写入 Learning_DB.user_screenshots
-        screenshot_db_id = _try_persist_user_screenshot_to_learning_db(
+        if client_request_id is not None:
+            if not created_at: raise HTTPException(422, "Photo timestamp required")
+            try:
+                result, archive = await asyncio.to_thread(generate_owned_photo, image_bytes,
+                    filename=file.filename, user_id=user_id, identity=client_request_id, created_at=created_at,
+                    analyzer=extract_all_info_from_screenshot_bytes, project_root=project_root)
+            except ValueError as error:
+                raise HTTPException(409 if "reused" in str(error) else 422, str(error))
+            receipt = await asyncio.to_thread(try_persist_photo_archive, archive)
+            return {**result, "photo_receipt": receipt, "client_request_id": client_request_id}
+        return await asyncio.to_thread(process_screenshot,
+            image_bytes,
+            filename=file.filename,
             user_id=user_id,
-            image_path=image_save_path,
-            analysis_payload=result,
-            screenshot_ts=ts,
-            source_file=file.filename,
+            analyzer=extract_all_info_from_screenshot_bytes,
+            archive_suffix="full_info",
+            persist_callback=_try_persist_user_screenshot_to_learning_db,
+            project_root=project_root,
         )
-
-        result["image_path"] = image_save_path
-        result["analysis_archived_at"] = analysis_save_path
-        result["screenshot_timestamp"] = ts
-        result["screenshot_datetime"] = screenshot_datetime
-        if screenshot_db_id is not None:
-            result["user_screenshot_id"] = screenshot_db_id
-        return result
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1892,97 +1401,6 @@ async def query_rewrite(request: QueryRewriteRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/chat")
-async def chat(request: ChatRequest):
-    """与 AI 对话，自动维护上下文记忆"""
-    try:
-        # 1) 读取最近摘要作为“前置知识”（每类最新两条）
-        memory_paths = get_default_paths(project_root=project_root)
-        seg_summaries, merged_summaries = load_latest_summaries(memory_paths, request.user_id)
-        memory_prompt = build_memory_system_prompt(seg_summaries, merged_summaries)
-
-        # 2) 合并外部 system_prompt 与记忆 prompt
-        if request.system_prompt and memory_prompt:
-            system_prompt = f"{request.system_prompt}\n\n{memory_prompt}"
-        elif request.system_prompt:
-            system_prompt = request.system_prompt
-        else:
-            system_prompt = memory_prompt or None
-
-        # 创建或获取用户的对话会话
-        chat_manager = create_chat_session(request.user_id)
-        
-        # 发送消息并获取回复
-        response = chat_manager.chat(
-            user_message=request.message,
-            system_prompt=system_prompt
-        )
-
-        # 3) 落盘：原始对话片段 + 250字摘要 + (可选) 两两合并300字摘要
-        persist_info = record_exchange_and_update_summaries(
-            memory_paths,
-            user_id=request.user_id,
-            user_message=request.message,
-            assistant_message=response,
-            system_prompt_used=system_prompt,
-            segment_summaries_used=seg_summaries,
-            merged_summaries_used=merged_summaries,
-        )
-        
-        return {
-            "user_id": request.user_id,
-            "user_message": request.message,
-            "ai_response": response,
-            "memory": {
-                "used": {
-                    "segment_summaries": len(seg_summaries),
-                    "merged_summaries": len(merged_summaries),
-                },
-                "written": {
-                    "segment_file": persist_info.get("segment_file"),
-                    "segment_summary_file": persist_info.get("segment_summary_file"),
-                    "merged_summary_file": persist_info.get("merged_summary_file"),
-                },
-            },
-            "success": True
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.post("/chat/history")
-async def get_chat_history(request: ChatHistoryRequest):
-    """获取用户的对话历史"""
-    try:
-        chat_manager = create_chat_session(request.user_id)
-        history = chat_manager.get_history(limit=request.limit)
-        
-        return {
-            "user_id": request.user_id,
-            "history": history,
-            "total_messages": len(history),
-            "success": True
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.post("/chat/clear")
-async def clear_chat_history(request: ChatHistoryRequest):
-    """清空用户的对话历史"""
-    try:
-        chat_manager = create_chat_session(request.user_id)
-        chat_manager.clear_history()
-        
-        return {
-            "user_id": request.user_id,
-            "message": "对话历史已清空",
-            "success": True
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
 @app.post("/generate_daily_briefing")
 async def api_generate_daily_briefing(request: DailyBriefingRequest):
     """
@@ -2046,10 +1464,18 @@ async def api_update_daily_briefing(request: UpdateBriefingRequest):
 
 
 @app.post("/generate_sparklink_brief")
-async def api_generate_sparklink_brief(request: SparkLinkBriefRequest):
+async def api_generate_sparklink_brief(request: SparkLinkBriefRequest, background_tasks: BackgroundTasks):
     """SparkLink：用 date_a 的课外截图信息关联 date_b 的课内简报，生成融合简报并可选落盘。"""
     try:
-        result = process_sparklink_brief(
+        if request.client_request_id is not None:
+            try:
+                payload, path = await asyncio.to_thread(generate_owned_link, request.model_dump(), project_root, process_sparklink_brief)
+            except ValueError as error:
+                raise HTTPException(409, str(error)) from error
+            background_tasks.add_task(try_persist_link_archive, path)
+            return {"posterior_insight": payload["insight"], "key_concepts": payload["concepts"],
+                "id": payload["id"], "created_at": payload["created_at"]}
+        result = await asyncio.to_thread(process_sparklink_brief,
             date_a=request.date_a,
             date_b=request.date_b,
             user_id=request.user_id,
@@ -2082,33 +1508,36 @@ async def api_generate_sparklink_brief(request: SparkLinkBriefRequest):
 # ===== 知识树 Job 接口（与前端约定的三个接口）=====
 
 @app.post("/v1/pdf/jobs", response_model=JobCreateResp)
-async def create_pdf_job(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
+async def create_pdf_job(background_tasks: BackgroundTasks, file: UploadFile = File(...),
+                         user_id: Optional[int] = Form(None, ge=1),
+                         request_id: Optional[str] = Form(None, pattern=r"^[A-Za-z0-9_-]{1,64}$"),
+                         source_file_name: Optional[str] = Form(None),
+                         source_file_path: Optional[str] = Form(None),
+                         source_upload_date: Optional[str] = Form(None)):
     """上传 PDF -> 异步生成知识树，返回 jobId（前端随后轮询状态）"""
     if file.content_type != "application/pdf":
         raise HTTPException(status_code=400, detail="Only PDF supported (application/pdf)")
 
-    pdf_bytes = await file.read()
-    if not pdf_bytes:
-        raise HTTPException(status_code=400, detail="Empty file")
-
-    job_id = str(uuid.uuid4())
-    JOBS[job_id] = {
-        "status": "queued",
-        "progress": 0.0,
-        "result": None,
-        "error": None,
-        "created_at": time.time(),
-    }
-
-    background_tasks.add_task(_run_knowledge_tree_job, job_id, pdf_bytes, file.filename or "upload.pdf")
+    try:
+        fields = (source_file_name, source_file_path, source_upload_date)
+        if any(field is not None for field in fields) and not all(field is not None for field in fields):
+            raise ValueError("All PDF source metadata fields are required together")
+        metadata = {"file_name": source_file_name, "file_path": source_file_path, "upload_date": source_upload_date} if source_file_name is not None else None
+        job_id = await asyncio.to_thread(PDF_JOBS.submit, file.file, file.filename or "upload.pdf", user_id, request_id, source_metadata=metadata)
+    except PdfJobConflict as error:
+        raise HTTPException(status_code=409, detail=str(error))
+    except ValueError as error:
+        raise HTTPException(status_code=400 if str(error) == "Empty PDF" else 422, detail=str(error))
+    background_tasks.add_task(_run_knowledge_tree_job, job_id)
     return JobCreateResp(jobId=job_id)
 
 
 @app.get("/v1/pdf/jobs/{job_id}", response_model=JobStatusResp)
-def get_pdf_job(job_id: str):
+def get_pdf_job(job_id: str, user_id: Optional[int] = Query(None, ge=1)):
     """轮询 Job 状态：queued | extracting | llm | done | error"""
-    j = JOBS.get(job_id)
-    if not j:
+    try:
+        j = PDF_JOBS.status(job_id, user_id)
+    except FileNotFoundError:
         raise HTTPException(status_code=404, detail="job not found")
     return JobStatusResp(
         jobId=job_id,
@@ -2119,14 +1548,15 @@ def get_pdf_job(job_id: str):
 
 
 @app.get("/v1/pdf/jobs/{job_id}/result")
-def get_pdf_job_result(job_id: str):
+def get_pdf_job_result(job_id: str, user_id: Optional[int] = Query(None, ge=1)):
     """获取已完成 Job 的知识树结果（status=done 时才可取）"""
-    j = JOBS.get(job_id)
-    if not j:
+    try:
+        result = PDF_JOBS.result(job_id, user_id)
+    except FileNotFoundError:
         raise HTTPException(status_code=404, detail="job not found")
-    if j["status"] != "done":
-        raise HTTPException(status_code=409, detail=f"job not done, status={j['status']}")
-    return JSONResponse(content=j["result"])
+    if result is None:
+        raise HTTPException(status_code=409, detail="job not done")
+    return JSONResponse(content=result)
 
 
 # ===== Knowledge Tree (RAG QA) 接入到 8001 =====
@@ -2139,8 +1569,111 @@ def knowledge_tree_health():
     return _kt_create_response(200, "healthy", {"sessions": sessions})
 
 
+@app.post("/api/v1/documents/add")
+def knowledge_tree_documents_add(request: KnowledgeTreeDocumentsAddRequest):
+    """把旧的批量文档入库请求接到统一 8001 RAG 网关。"""
+    try:
+        from knowledge_tree.api_server import get_search_instance
+
+        search = get_search_instance(request.collection)
+        ids = search.add_documents(
+            documents=request.documents,
+            metadatas=request.metadatas,
+            ids=request.ids,
+        )
+        return _kt_create_response(
+            200,
+            "success",
+            {
+                "ids": ids,
+                "count": search.get_document_count(),
+                "collection": request.collection,
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=_kt_create_response(400, str(exc), error="INVALID_PARAM"),
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=_kt_create_response(500, f"文档入库失败: {exc}", error="DATABASE_ERROR"),
+        )
+
+
+def _answer_knowledge_question(payload):
+    request = KnowledgeTreeQARequest(**payload)
+    qa = _kt_get_or_create_session(request.session_id, request.user_id, request.tree_id, request.map_id)
+    context = {key: getattr(request, key) for key in ("user_id", "map_id", "tree_id", "source", "node_id", "node_path", "node_title")}
+    with qa.request_lock:
+        prior, _ = QUESTION_JOBS.local_questions(request.session_id, request.user_id, request.tree_id, request.map_id,
+            before=payload.get("_accepted_at"), include_pending=True)
+        entries = {}
+        for row in list(getattr(qa, "trajectory_history", [])) + prior:
+            created = row.get("created_at")
+            if created and payload.get("_accepted_at") and _question_time(created) >= _question_time(payload["_accepted_at"]): continue
+            entries[(_question_time(created) if created else None, row.get("query"), row.get("node_id"))] = row
+        previous = sorted(entries.values(), key=lambda row: _question_time(row.get("created_at") or "0001-01-01T00:00:00+00:00"))[-qa.conversation_history.max_turns:]
+        qa.restore_conversation_history(previous)
+        result = qa.answer(query=request.query, n_learning_results=request.n_learning_results, n_qa_results=request.n_qa_results,
+            save_analysis=bool(request.save_analysis) and not request.defer_analysis,
+            node_context=context, trajectory=previous, generate_analysis=not request.defer_analysis)
+        if str(result.get("answer") or "").startswith(("生成回答失败:", "LLM 客户端未初始化")):
+            qa.restore_conversation_history(previous)
+            raise QuestionAnswerPending(result)
+        if qa.trajectory_history: qa.trajectory_history[-1]["created_at"] = payload.get("_accepted_at")
+        return result
+
+
+def _complete_knowledge_question_analysis(identity):
+    _, job = QUESTION_JOBS._read(identity)
+    payload = job["request"]
+    if not payload.get("save_analysis", True) or not payload.get("defer_analysis", True): return
+    qa = _kt_get_or_create_session(payload["session_id"], payload.get("user_id"), payload.get("tree_id"), payload.get("map_id"))
+    def generate(result):
+        return qa.generate_learning_analysis(query=result["query"], answer=result["answer"],
+            learning_context=list(result.get("learning_context") or []), qa_context=list(result.get("qa_context") or []))
+    return QUESTION_JOBS.analyze(identity, generate, qa.save_learning_analysis)
+
+
+def _complete_knowledge_question(identity):
+    QUESTION_JOBS.try_deliver(identity)
+    try:
+        _complete_knowledge_question_analysis(identity)
+    except QuestionCleared:
+        pass
+    except Exception as error:
+        print("[knowledge_questions] analysis retained", identity, type(error).__name__)
+
+
+@app.on_event("startup")
+async def _start_knowledge_question_replay():
+    async def replay_loop():
+        while True:
+            try:
+                await asyncio.to_thread(QUESTION_JOBS.replay, _answer_knowledge_question, _complete_knowledge_question_analysis)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                print("[knowledge_questions] recovery will retry", type(error).__name__)
+            await asyncio.sleep(30)
+    app.state.knowledge_question_replay = asyncio.create_task(replay_loop())
+
+
+@app.on_event("shutdown")
+async def _stop_knowledge_question_replay():
+    task = getattr(app.state, "knowledge_question_replay", None)
+    if task is not None:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
 @app.post("/api/v1/qa/ask")
-def knowledge_tree_qa_ask(request: KnowledgeTreeQARequest):
+def knowledge_tree_qa_ask(request: KnowledgeTreeQARequest, background_tasks: BackgroundTasks, response: Response):
     """兼容 knowledge_tree/api_server.py 的 RAG 问答接口（同端口 8001）。"""
 
     query = (request.query or "").strip()
@@ -2148,31 +1681,47 @@ def knowledge_tree_qa_ask(request: KnowledgeTreeQARequest):
         raise HTTPException(status_code=400, detail=_kt_create_response(400, "query 不能为空", error="INVALID_PARAM"))
 
     try:
-        qa = _kt_get_or_create_session(request.session_id)
-        result = qa.answer(
-            query=query,
-            n_learning_results=int(request.n_learning_results),
-            n_qa_results=int(request.n_qa_results),
-            save_analysis=bool(request.save_analysis),
-        )
+        identity = QUESTION_JOBS.accept(request.model_dump())
+        completed = True
+        try:
+            result = QUESTION_JOBS.run(identity, _answer_knowledge_question)
+        except QuestionAnswerPending as pending:
+            result, completed = pending.result, False
+        # The answer and optional analysis inputs are durable before the HTTP response is sent.
+        if completed: background_tasks.add_task(_complete_knowledge_question, identity)
+        response.headers["X-Knowledge-Question-Version"] = "1"
+        response.headers["X-Knowledge-Question-Completed"] = "1" if completed else "0"
+        acknowledgement = QUESTION_JOBS.acknowledgement(identity)
+        qa = _kt_get_or_create_session(request.session_id, request.user_id, request.tree_id, request.map_id)
+        with qa.request_lock:
+            data: Dict[str, Any] = {
+                "sessionId": request.session_id,
+                "query": result.get("query", query),
+                "answer": result.get("answer", ""),
+                "learningAnalysis": result.get("learning_analysis"),
+                "analysisDeferred": bool(request.defer_analysis and request.save_analysis),
+                "analysisId": result.get("analysis_id"),
+                "learningContext": result.get("learning_context"),
+                "qaContext": result.get("qa_context"),
+                "rewrittenQuery": result.get("rewritten_query"),
+                "retrievedNodeIds": result.get("retrieved_node_ids", []),
+                "retrievalLatencyMs": result.get("retrieval_latency_ms"),
+                "nodeId": request.node_id,
+                **acknowledgement,
+                "acknowledgedRequest": {**request.model_dump(by_alias=True), "requestId": acknowledgement["requestId"], "query": query},
+            }
 
-        data: Dict[str, Any] = {
-            "sessionId": request.session_id,
-            "query": result.get("query", query),
-            "answer": result.get("answer", ""),
-            "learningAnalysis": result.get("learning_analysis"),
-            "analysisId": result.get("analysis_id"),
-            "learningContext": result.get("learning_context"),
-            "qaContext": result.get("qa_context"),
-        }
-
-        if bool(request.include_history):
-            try:
-                data["conversationHistory"] = qa.get_conversation_history()
-            except Exception:
-                data["conversationHistory"] = []
+            if bool(request.include_history):
+                try:
+                    data["conversationHistory"] = qa.get_conversation_history()
+                    data["questionTrajectory"] = list(getattr(qa, "trajectory_history", []))
+                except Exception:
+                    data["conversationHistory"] = []
+                    data["questionTrajectory"] = []
 
         return _kt_create_response(200, "success", data)
+    except QuestionCleared as e:
+        raise HTTPException(status_code=410, detail=_kt_create_response(410, str(e), error="HISTORY_CLEARED"))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=_kt_create_response(400, str(e), error="INVALID_PARAM"))
     except RuntimeError as e:
@@ -2186,20 +1735,59 @@ def knowledge_tree_qa_ask(request: KnowledgeTreeQARequest):
 
 @app.post("/knowledge_tree/history")
 def knowledge_tree_history(request: KnowledgeTreeHistoryRequest):
-    """获取某个 sessionId 的对话历史（仅内存；进程重启会丢失）。"""
+    """获取某个 sessionId 的对话历史；当前会话优先使用内存，轨迹由 Learning_DB 持久化。"""
     try:
-        qa = _kt_get_or_create_session(request.session_id)
-        return _kt_create_response(200, "success", {"sessionId": request.session_id, "conversationHistory": qa.get_conversation_history()})
+        qa = _kt_get_or_create_session(request.session_id, request.user_id, request.tree_id, request.map_id)
+        return _kt_create_response(
+            200,
+            "success",
+            {
+                "sessionId": request.session_id,
+                "conversationHistory": qa.get_conversation_history(),
+                "questionTrajectory": list(getattr(qa, "trajectory_history", [])),
+            },
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=_kt_create_response(500, "获取历史失败", error="SERVER_ERROR"))
+
+
+@app.post("/knowledge_tree/chat/history")
+def knowledge_tree_chat_history(request: KnowledgeTreeChatHistoryRequest, response: Response):
+    """Restore completed primary questions for one owned node without creating a model session."""
+    try:
+        page = QUESTION_JOBS.chat_history(request.session_id, request.user_id, request.tree_id,
+            request.map_id, request.node_id, request.limit, request.before)
+        response.headers["X-Knowledge-Chat-History-Version"] = "1"
+        return _kt_create_response(200, "success", {"version": 1, "sessionId": request.session_id,
+            "userId": request.user_id, "treeId": request.tree_id, "mapId": request.map_id,
+            "nodeId": request.node_id, **page})
+    except Exception:
+        # Never acknowledge an empty complete history when an archive is damaged/unavailable.
+        raise HTTPException(status_code=503, detail=_kt_create_response(503, "聊天历史暂不可用", error="HISTORY_UNAVAILABLE"))
+
+
+@app.post("/knowledge_tree/chat/clear")
+def knowledge_tree_chat_clear(request: KnowledgeTreeChatClearRequest, response: Response):
+    try:
+        QUESTION_JOBS.hide_chat(request.session_id, request.user_id, request.tree_id, request.map_id,
+            request.node_id, request.clear_id, request.request_ids)
+        response.headers["X-Knowledge-Chat-Clear-Version"] = "1"
+        return _kt_create_response(200, "success", {"sessionId": request.session_id, "userId": request.user_id,
+            "treeId": request.tree_id, "mapId": request.map_id, "nodeId": request.node_id,
+            "clearId": request.clear_id, "requestIds": request.request_ids})
+    except Exception:
+        raise HTTPException(status_code=503, detail=_kt_create_response(503, "节点清空暂未完成", error="CLEAR_UNAVAILABLE"))
 
 
 @app.post("/knowledge_tree/history/clear")
 def knowledge_tree_clear_history(request: KnowledgeTreeHistoryRequest):
     """清空某个 sessionId 的对话历史。"""
     try:
-        qa = _kt_get_or_create_session(request.session_id)
-        qa.clear_history()
+        qa = _kt_get_or_create_session(request.session_id, request.user_id, request.tree_id, request.map_id)
+        def clear_hot_history():
+            with qa.request_lock: qa.clear_history()
+        QUESTION_JOBS.clear(request.session_id, request.user_id, request.tree_id, request.map_id,
+            clear_history=clear_hot_history)
         return _kt_create_response(200, "success", {"sessionId": request.session_id})
     except Exception as e:
         raise HTTPException(status_code=500, detail=_kt_create_response(500, "清空历史失败", error="SERVER_ERROR"))
@@ -2210,7 +1798,7 @@ def knowledge_tree_ingest_tree(request: KnowledgeTreeIngestTreeRequest):
     """把“知识树 JSON”写入 ChromaDB（用于 /api/v1/qa/ask 的检索增强）。
 
     - 你可以直接传 tree（TreeRoot dict）
-    - 或者传 jobId：从 /v1/pdf/jobs 的内存结果里取对应 job 的 result 当作 tree
+    - 或者传 jobId：从持久 PDF 作业里取对应结果（有归属作业必须带原 userId）
     """
 
     collection = (request.collection or "concepts").strip() or "concepts"
@@ -2221,10 +1809,12 @@ def knowledge_tree_ingest_tree(request: KnowledgeTreeIngestTreeRequest):
         job_id = (request.job_id or "").strip()
         if not job_id:
             raise HTTPException(status_code=400, detail=_kt_create_response(400, "必须提供 tree 或 jobId", error="INVALID_PARAM"))
-        j = JOBS.get(job_id)
-        if not j or j.get("status") != "done":
+        try:
+            tree = PDF_JOBS.result(job_id, request.user_id)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="job not found")
+        if tree is None:
             raise HTTPException(status_code=409, detail=_kt_create_response(409, "job 未完成或不存在", error="JOB_NOT_READY"))
-        tree = j.get("result")
 
     debug = bool(getattr(request, "debug", False))
 
