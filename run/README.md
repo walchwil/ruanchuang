@@ -427,3 +427,32 @@ The tests validate migration, real Room pruning, large-body native reads,
 reflection-file/WorkManager account protection and native SQLite reclamation.
 They do not prove production networking, cloud-model quality, full UI flows or
 long-term app-wide storage limits. Stop the test emulator after use.
+
+## Real Android account recovery acceptance
+
+With the disposable emulator running, execute
+`./test/verify_android_account_recovery.ps1` from the project root. It starts a
+fresh isolated actual Learning_DB/SQLite fixture on localhost:18000, builds a
+temporary Android Learning API endpoint profile, and runs real JWT/HTTP/SQL,
+Room/files/DataStore and application Coil checks. It drops successful creation
+receipts only after SQL commits to verify durable retries and deduplication.
+Empty private repositories recover card/reflection, tree, Elite case and image
+bytes; cross-account access is rejected. A separate seed/restore invocation
+uses the production Context repositories and actual Room singleton path, with
+real adb uninstall/reinstall between phases, to verify server-only restoration
+after all login/private data disappear. No gateway or cloud model is involved.
+
+The script requires an emulator serial and free port 18000, uses a new fixture
+directory on D for each run, and checks all three instrumentation verdicts.
+It stops only its own backend in finally, rebuilds/reinstalls default endpoint
+APKs and clears isolated app data. Logs are in data/test/android-account-recovery.log
+and native-account.stderr.log. The script leaves the emulator running; stop it
+after inspecting results. It modifies the disposable installation and cannot
+be used on a phone containing business records. The fixture accounts/secrets
+are public test-only values, never a production identity or credential.
+
+Android 35 acceptance passed on 2026-10-04. This demonstrates actual repository
+networking and reinstallation, not complete UI flows, production availability,
+cloud generation, native constrained background retries, physical phone
+transfer or long-term app-wide storage. Historical ownership still requires
+the original account registry or independently reviewed evidence.

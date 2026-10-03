@@ -156,4 +156,12 @@ Docker Compose configuration validates, but Docker containers, remote S3/MinIO,
 real multi-host volumes and production legacy upgrades have not been exercised.
 The isolated MySQL test process is stopped after validation; it is not a
 production service. The current development SQLite has no restored historical
-account registry. Unknown ownership and Android device acceptance remain open.
+account registry. Unknown ownership and complete Android UI/production acceptance remain open.
+
+Subsequent Android 35 acceptance (2026-10-04) used the actual isolated
+Learning_DB/SQLite HTTP service: account JWT login/switching, lost committed
+receipts/deduplicated retries, empty-private-storage recovery with authenticated
+Coil images, and real APK uninstall/reinstall recovery through production
+Context repositories passed. See test/verify_android_account_recovery.ps1.
+This does not restore the missing historical account registry or validate
+production databases, full UI, cloud generation or long-term storage curves.
