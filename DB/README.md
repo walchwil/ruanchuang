@@ -588,3 +588,67 @@ and endpoints remain as above, network probes are null and fixture ports stopped
 All runtime/storage/logs remain on D; no downloads, cloud calls, pushes or
 deployment. Full workflow/capacity/remote-store and classroom-quality/TTFT
 acceptance and original historical account provenance remain open.
+
+### Durable meeting audio and actual recorder recovery (2026-10-04)
+
+The existing `/meeting_transcribe` route accepts optional form fields `user_id`
+and `client_request_id`. Identified requests use account-scoped durable audio
+and `accepted.json` under `data/meeting_transcriptions`; original audio SHA-256,
+size and suffix belong to the accepted request. Synchronous file/ASR work runs
+outside the event loop. Same-request concurrency uses the existing generation,
+native file and optional database locks. A completed result is atomically committed
+with its checksum before returning identity/hash acknowledgement fields. A retry
+or new gateway process reuses the committed result, without another ASR call.
+Input conflicts, unconfirmed original conflicts, incomplete results and corrupted
+checksums retain evidence and do not return successful empty content. New audio
+copies use the existing storage reserve check; committed-result retries hash the
+incoming stream without writing another audio copy. Low-space admission is 507.
+Original audio is not automatically deleted from the server.
+
+Android sends its original owner and stable memo ID, then verifies the receipt's
+owner/ID/audio hash before parsing and saving. Failed/unmatched responses retain
+the private audio task for WorkManager retry. Existing Markdown parsing, Room
+and SQL memo persistence, completed-audio limits and page interactions remain.
+Streaming file hashing was extracted from PhotoRepository into one shared helper;
+its existing digest entry remains a delegate. Room stays 16, and SQL schema/API
+for meeting memos is unchanged. Upgrade the gateway **before** the new APK: an
+older gateway's unscoped 200 response lacks the required receipt and the new
+worker intentionally retries while retaining the original. Requests without
+`client_request_id` keep the legacy response and temporary-file cleanup.
+
+Backend checks passed: audio route/storage/concurrency 6, authorization 12,
+mobile storage API 17 (35 total). Checks include lost-response reuse, fresh route
+state, concurrent duplicate serialization with an unrelated request completing,
+owner/input conflicts, malformed or corrupt facts, acceptance/result write
+failures, low-space behavior and legacy compatibility. The default Android
+restoration actually executed all 120 JVM checks, zero failures/errors/skips;
+debug and instrumentation APKs compile.
+
+`./test/verify_android_workflow_recovery.ps1 -Workflow meeting` passed six actual
+instrumentation phases: login, offline, offline_restarted, interrupted, online,
+restore. With microphone permission and a foreground activity, the real recorder
+service started, paused, resumed and finalized MP4/AAC; MediaExtractor read an
+actual audio sample. Network-constrained work remained queued at attempt 0. An
+actual Android reboot increased BOOT_COUNT and retained account, original hash
+and task. The fixture substituted only remote ASR text and discarded its first
+committed HTTP response with 503: the actual worker backed off, kept the audio,
+and wrote no Room/SQL transcript yet. Phone force-stop and gateway process restart
+retained the result. Restored work completed with two uploads but one ASR call,
+then persisted SQL minutes and released its private input. Cache removal forced
+API detail recovery; actual MeetingDetailPage rendered the topic and hid it on
+account switch. Uninstall/reinstall cleared token/Room/tasks, and same-account
+login recovered history and details; the other account got no history/404 detail.
+
+Latest default APK SHA-256 is
+`F41164CBA2F2AA619DA005898DFF2AAE6FE45C7050C38CCE132E0CA9197CE155`.
+Default endpoints/probes were restored, fixture ports stopped and emulator
+closed. No downloads, real ASR/cloud calls, pushes or deployment occurred; all
+runtime/log/storage remained on D. This proves finalized recorder recovery, not
+microphone intelligibility, external picker permissions, a kill before MP4
+finalization, or ASR quality. An ASR call returning before atomic result commit
+can still repeat after a crash. Gateway-only accepted results are not yet
+automatically published to SQL while the phone is absent; reinstall before
+client Room/SQL persistence needs a separate recovery path. Server originals and
+accepted results remain available for that work. Historical accounts, remote
+multi-host storage, complete navigation/workflows, true device change, whole-app
+capacity, semantic recall and TTFT remain open; the full goal stays active.

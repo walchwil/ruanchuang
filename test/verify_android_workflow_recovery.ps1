@@ -1,4 +1,4 @@
-param([string]$Serial = 'emulator-5554', [ValidateSet('question','pdf','photo','recommendation')][string]$Workflow = 'question')
+param([string]$Serial = 'emulator-5554', [ValidateSet('question','pdf','photo','recommendation','meeting')][string]$Workflow = 'question')
 $ErrorActionPreference = 'Stop'
 $workspace = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if ((Split-Path -Qualifier $workspace) -ne 'D:' -or $Serial -notmatch '^emulator-\d+$') { throw 'Use a disposable emulator and D: storage' }
@@ -25,6 +25,7 @@ $testMethod = switch ($Workflow) {
     'pdf' { 'com.example.help_stu_agent.PdfRecoveryRuntimeTest#offlinePdfSurvivesProcessAndServerRestartAndReinstall' }
     'photo' { 'com.example.help_stu_agent.PhotoRecoveryRuntimeTest#offlinePhotoSurvivesDeviceAndServerRestartAndReinstall' }
     'recommendation' { 'com.example.help_stu_agent.RecommendationRuntimeTest#renderedRecommendationFollowsAccountAndRejectsFailedOrLateResponses' }
+    'meeting' { 'com.example.help_stu_agent.MeetingRecoveryRuntimeTest#realRecordingSurvivesDeviceAndServerRestartAndReinstall' }
 }
 $helpers = @()
 $profileAttempted = $false
@@ -60,7 +61,7 @@ function Set-Network([bool]$Connected) {
 function Invoke-Phase([string]$Phase) {
     Write-Output "$Workflow acceptance: $Phase"
     $result = & $adb -s $Serial shell am instrument -w -r -e class $testMethod `
-        -e questionPhase $Phase -e pdfPhase $Phase -e photoPhase $Phase -e recommendationPhase $Phase com.example.help_stu_agent.test/androidx.test.runner.AndroidJUnitRunner
+        -e questionPhase $Phase -e pdfPhase $Phase -e photoPhase $Phase -e recommendationPhase $Phase -e meetingPhase $Phase com.example.help_stu_agent.test/androidx.test.runner.AndroidJUnitRunner
     $runnerExit = $LASTEXITCODE
     $result | Tee-Object -FilePath $log -Append
     if ($runnerExit -ne 0 -or ($result -join "`n") -notmatch '(?m)^OK \(1 test\)\r?$') { throw "Native $Workflow phase $Phase failed; inspect $log" }
@@ -111,6 +112,10 @@ try {
     Install-Artifacts
     $cleared = & $adb -s $Serial shell pm clear com.example.help_stu_agent
     if ($LASTEXITCODE -ne 0 -or ($cleared -join "`n") -notmatch '(?m)^Success\r?$') { throw 'Failed to clear disposable test installation' }
+    if ($Workflow -eq 'meeting') {
+        & $adb -s $Serial shell pm grant com.example.help_stu_agent android.permission.RECORD_AUDIO
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot grant microphone permission to the disposable recording test' }
+    }
     Set-Content -LiteralPath $log -Value ''
     Set-Network $true
     Invoke-Phase 'login'
@@ -119,7 +124,7 @@ try {
     } else {
     Set-Network $false
     Invoke-Phase 'offline'
-    if ($Workflow -eq 'photo') {
+    if ($Workflow -in @('photo','meeting')) {
         & $adb -s $Serial reboot
         if ($LASTEXITCODE -ne 0) { throw 'Cannot reboot the disposable Android emulator' }
         $booted = $false
@@ -164,6 +169,19 @@ try {
         if ($recoveryAudit.pdf_calls.elite -ne 1 -or $recoveryAudit.elite_structure_calls -ne 1 -or $recoveryAudit.pdf_starts -ne 3) { throw 'Server repeated an already committed Elite model result' }
         if (@($recoveryAudit.elite_image_calls).Count -ne 6 -or @($recoveryAudit.elite_image_calls.prompt_sha256 | Select-Object -Unique).Count -ne 6) { throw 'Server regenerated a previously committed Elite image' }
         Write-Output 'Server checkpoint restored two SQL Elite ideas while Android was offline/stopped; no model regeneration'
+        Set-Network $true
+        Invoke-Phase 'online'
+    } elseif ($Workflow -eq 'meeting') {
+        Invoke-Phase 'interrupted'
+        Set-Network $false
+        & $adb -s $Serial shell am force-stop com.example.help_stu_agent
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot stop the isolated meeting app process' }
+        Stop-Helper $gatewayHelper
+        $gatewayHelper = Start-Helper $gatewayFixture $true
+        $fixtureHeaders = @{ 'X-Internal-Token' = 'native-acceptance-only-service-key' }
+        $history = Invoke-RestMethod 'http://127.0.0.1:18000/api/v1/meeting-memos?user_id=1' -Headers $fixtureHeaders -TimeoutSec 2
+        $recoveryAudit = Invoke-RestMethod 'http://127.0.0.1:18001/native/audit' -Headers $fixtureHeaders -TimeoutSec 2
+        if (@($history).Count -ne 0 -or @($recoveryAudit.meeting_calls).Count -ne 1 -or $recoveryAudit.meeting_starts -ne 2) { throw 'Meeting fixture did not retain the committed ASR result across restart' }
         Set-Network $true
         Invoke-Phase 'online'
     } else {

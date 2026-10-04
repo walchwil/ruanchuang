@@ -13,7 +13,7 @@ workflow = sys.argv[2] if len(sys.argv) > 2 else "question"
 resume = "--resume" in sys.argv[3:]
 marker = directory / "native-fixture.json"
 proof = {"version": 1, "workflow": workflow}
-if workflow not in {"question", "pdf", "photo", "recommendation"} or directory.drive.upper() != "D:" or not directory.is_relative_to((ROOT / "data/test").resolve()):
+if workflow not in {"question", "pdf", "photo", "recommendation", "meeting"} or directory.drive.upper() != "D:" or not directory.is_relative_to((ROOT / "data/test").resolve()):
     raise RuntimeError("Use a fresh gateway fixture under D: project test storage")
 if resume:
     if not marker.is_file() or json.loads(marker.read_text()) != proof: raise RuntimeError("Cannot resume an unproved native fixture")
@@ -107,6 +107,15 @@ async def lose_first_committed_answer(request: Request, call_next):
         if lose:
             async for _ in response.body_iterator: pass
             return JSONResponse({"detail": "Disposable fixture lost a committed photo receipt"}, status_code=503)
+    if workflow == "meeting" and request.url.path == "/meeting_transcribe" and response.status_code == 200:
+        with audit_lock:
+            audit["meeting_requests"] += 1
+            lose = audit["lost_meeting_receipts"] == 0
+            if lose: audit["lost_meeting_receipts"] += 1
+            _atomic_write_json(str(directory / "audit.json"), audit)
+        if lose:
+            async for _ in response.body_iterator: pass
+            return JSONResponse({"detail": "Disposable fixture lost a committed audio receipt"}, status_code=503)
     return response
 
 
@@ -119,6 +128,9 @@ elif workflow == "photo":
 elif workflow == "recommendation":
     from native_recommendation_routes import attach_recommendation_routes
     attach_recommendation_routes(app, directory, audit, audit_lock)
+elif workflow == "meeting":
+    from native_meeting_routes import attach_native_meeting_routes
+    attach_native_meeting_routes(app, directory, audit, audit_lock)
 secure_routes(app, public={"/native/health", "/native/connectivity"}, gateway=True,
     service_only={"/native/recommendation-control"}, principal_validator=validate_principal)
 app.add_event_handler("shutdown", close_principal_client)
