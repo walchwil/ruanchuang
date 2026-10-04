@@ -1,6 +1,8 @@
 """Actual recommendation selection/HTTP shape and account boundaries; no inference."""
 import ast
-from datetime import datetime
+import asyncio
+from contextlib import closing
+from datetime import datetime, timezone
 import glob
 import json
 import os
@@ -18,15 +20,17 @@ from jose import jwt
 from DB.auth import secure_routes
 from skill.ebbinghaus_recommender import recommend_ebbinghaus_brief
 from skill.briefing_storage import to_minimal_daily_brief_response
+from run.services.brief_inputs import owned_brief_pages
 
 
 def attach_recommendations(app, directory):
-    names = {"_read_owned_brief", "_scan_daily_brief_files_for_user", "_build_user_history_from_daily_briefs", "recommend_content_get"}
+    names = {"_read_owned_brief", "_scan_daily_brief_files_for_user", "_build_user_history_from_daily_briefs", "_recommendation_payload", "recommend_content_get"}
     parsed = ast.parse((ROOT / "run/api/recommendations.py").read_text(encoding="utf-8"))
     selected = [node for node in parsed.body if getattr(node, "name", None) in names]
     if {node.name for node in selected} != names: raise RuntimeError("Recommendation route inventory changed")
-    namespace = dict(router=app, project_root=str(directory), os=os, glob=glob, json=json,
-        datetime=datetime, HTTPException=HTTPException, recommend_ebbinghaus_brief=recommend_ebbinghaus_brief,
+    namespace = dict(router=app, project_root=str(directory), os=os, glob=glob, json=json, asyncio=asyncio,
+        datetime=datetime, timezone=timezone, closing=closing, owned_brief_pages=owned_brief_pages,
+        HTTPException=HTTPException, recommend_ebbinghaus_brief=recommend_ebbinghaus_brief,
         to_minimal_daily_brief_response=to_minimal_daily_brief_response)
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(ROOT / "run/api/recommendations.py"), "exec"), namespace)
     return namespace
@@ -42,7 +46,7 @@ class RecommendationCheck(unittest.TestCase):
         self.app = FastAPI()
         self.namespace = attach_recommendations(self.app, self.directory)
         self.key = "isolated-recommendations-test-signing-key"
-        environment = patch.dict(os.environ, {"JWT_SECRET_KEY": self.key})
+        environment = patch.dict(os.environ, {"JWT_SECRET_KEY": self.key, "LEARNING_DB_DISABLE": "1"})
         environment.start()
         self.addCleanup(environment.stop)
         secure_routes(self.app, gateway=True)
@@ -90,7 +94,8 @@ class RecommendationCheck(unittest.TestCase):
 
     def test_selected_file_is_reverified_after_history_scan(self):
         path = self.write("brief_changed_user1.json", 2, "foreign", 1000)
-        self.namespace["_build_user_history_from_daily_briefs"] = lambda **kwargs: ([{"brief_id": 0, "last_view_time": 1000}], 1, [str(path)])
+        self.namespace["_build_user_history_from_daily_briefs"] = lambda **kwargs: ([{"brief_id": 0, "last_view_time": 1000}], 1,
+            [{"path": str(path), "remote": None, "viewed_at": 1000}])
         result = self.client.get("/recommend", headers=self.headers(1))
         self.assertEqual(result.status_code, 200)
         self.assertNotIn("foreign", result.text)

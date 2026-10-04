@@ -8,6 +8,7 @@ from typing import Any, Optional
 from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME
 from run.services.elite_ideas_persistence import _atomic_write_json
 from run.services.learning_db import api_base_url, requests_session_for_url
+from run.services.brief_inputs import owned_brief_pages
 
 
 DATA_SCREENSHOT_ROOT = os.path.join("data", "data_screenshot")
@@ -118,36 +119,8 @@ def _load_all_briefs_by_date(*, target_date: str, daily_briefs_dir: str, user_id
 
 
 def _owned_remote_briefs(target_date, user_id):
-    base = api_base_url()
-    found = []
-    params = {"user_id": user_id, "target_date": target_date, "limit": 100, "after_id": 0}
-    with requests_session_for_url(base) as session:
-        while True:
-            response = session.get(f"{base}/daily-briefs/learning-inputs", params=params, timeout=10)
-            response.raise_for_status()
-            page = response.json()
-            if not isinstance(page, list) or len(page) > 100:
-                raise ValueError("Invalid classroom input page; originals retained")
-            cursor = params["after_id"]
-            for item in page:
-                if not isinstance(item, dict) or item.get("version") != 1 or item.get("user_id") != user_id or \
-                    type(item.get("daily_brief_id")) is not int or item["daily_brief_id"] <= cursor or \
-                    not isinstance(item.get("brief"), dict) or item["brief"].get("user_id") != user_id or \
-                    item["brief"].get("target_date") != target_date:
-                    raise ValueError("Classroom input identity or cursor differs; originals retained")
-                identity = item.get("client_request_id")
-                if identity is not None and (not isinstance(identity, str) or not identity):
-                    raise ValueError("Invalid classroom request identity")
-                if item.get("card_id") is not None and item["card_id"] != f"{identity}_card":
-                    raise ValueError("Classroom card identity differs")
-                concepts = item["brief"].get("key_concepts")
-                if not isinstance(concepts, str) or not concepts.strip():
-                    raise ValueError("Classroom brief body is unavailable; originals retained")
-                found.append(item)
-                cursor = item["daily_brief_id"]
-            if len(page) < 100: break
-            params["after_id"] = cursor
-    return found
+    return [item for page in owned_brief_pages(user_id, target_date=target_date,
+        session_factory=requests_session_for_url) for item in page]
 
 
 def _owned_remote_screenshots(target_date, user_id, existing_ids):

@@ -266,6 +266,28 @@ store.run(sys.argv[3],generate)
         item = next(item for item in response.json() if item["daily_brief_id"] == first.json()["id"])
         self.assertEqual(item["brief"]["key_concepts"], "latest class reflection")
         self.assertEqual(item["brief"]["target_date"], "2026-10-01")
+        from sqlalchemy import event
+        statements = []
+        capture = lambda conn, cursor, sql, params, ctx, many: statements.append(sql)
+        event.listen(self.engine, "before_cursor_execute", capture)
+        try:
+            metadata = self.client.get("/api/v1/daily-briefs/learning-inputs", headers=self.headers,
+                params={"user_id": 1, "include_body": "false", "after_id": first.json()["id"] - 1, "limit": 1})
+            self.assertEqual(metadata.status_code, 200, metadata.text)
+            self.assertEqual(len(metadata.json()), 1)
+            archived = metadata.json()[0]
+            self.assertIsNone(archived["brief"])
+            self.assertEqual(archived["daily_brief_id"], item["daily_brief_id"])
+            self.assertEqual(archived["target_date"], "2026-10-01")
+            self.assertEqual(archived["archive_created_at"], "2026-10-01T23:59:59")
+            self.assertTrue(all("daily_briefs.key_concepts" not in sql.split("FROM")[0] and
+                "raw_json" not in sql.split("FROM")[0] for sql in statements))
+        finally:
+            event.remove(self.engine, "before_cursor_execute", capture)
+        selected = self.client.get("/api/v1/daily-briefs/learning-inputs", headers=self.headers,
+            params={"user_id": 1, "after_id": archived["daily_brief_id"] - 1, "limit": 1})
+        self.assertEqual(selected.status_code, 200, selected.text)
+        self.assertEqual(selected.json()[0]["brief"]["key_concepts"], "latest class reflection")
         self.assertEqual(self.client.get("/api/v1/daily-briefs/learning-inputs", headers=self.headers,
             params={"user_id": 2, "target_date": "2026-10-01"}).status_code, 403)
 

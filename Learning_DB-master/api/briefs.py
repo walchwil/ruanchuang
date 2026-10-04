@@ -1,6 +1,6 @@
 """Briefs HTTP endpoints; ownership is enforced by the shared database dependency."""
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from sqlalchemy.exc import IntegrityError
 from database import get_db
 from database import UserInformation, DailyBrief, DailyBriefRequest, KnowledgeCardSnapshot
@@ -56,13 +56,17 @@ def _daily_brief_from_receipt(receipt, input_hash, db):
 
 
 @router.get("/daily-briefs/learning-inputs")
-def learning_inputs(target_date: date, user_id: int = Query(..., ge=1),
-    after_id: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100), db: Session = Depends(get_db)):
+def learning_inputs(target_date: Optional[date] = None, user_id: int = Query(..., ge=1),
+    after_id: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100),
+    include_body: bool = True, db: Session = Depends(get_db)):
     """Daily archive day stays fixed; a proven linked card supplies its latest contents."""
-    start = datetime.combine(target_date, time.min)
-    rows = db.query(DailyBrief).filter(DailyBrief.user_id == user_id, DailyBrief.id > after_id,
-        DailyBrief.created_at >= start, DailyBrief.created_at < start + timedelta(days=1))\
-        .order_by(DailyBrief.id).limit(limit).all()
+    query = db.query(DailyBrief).filter(DailyBrief.user_id == user_id, DailyBrief.id > after_id)
+    if target_date is not None:
+        start = datetime.combine(target_date, time.min)
+        query = query.filter(DailyBrief.created_at >= start, DailyBrief.created_at < start + timedelta(days=1))
+    if not include_body:
+        query = query.options(load_only(DailyBrief.id, DailyBrief.user_id, DailyBrief.created_at))
+    rows = query.order_by(DailyBrief.id).limit(limit).all()
     if not rows: return []
     receipts = db.query(DailyBriefRequest).filter(DailyBriefRequest.user_id == user_id,
         DailyBriefRequest.daily_brief_id.in_([row.id for row in rows])).all()
@@ -72,7 +76,10 @@ def learning_inputs(target_date: date, user_id: int = Query(..., ge=1),
             raise HTTPException(409, "Ambiguous brief identity; originals retained")
         links[receipt.daily_brief_id] = receipt.client_request_id
     card_ids = [identity + "_card" for identity in links.values()]
-    cards = {card.id: card for card in db.query(KnowledgeCardSnapshot).filter(KnowledgeCardSnapshot.id.in_(card_ids)).all()}
+    card_query = db.query(KnowledgeCardSnapshot).filter(KnowledgeCardSnapshot.id.in_(card_ids))
+    if not include_body:
+        card_query = card_query.options(load_only(KnowledgeCardSnapshot.id, KnowledgeCardSnapshot.user_id))
+    cards = {card.id: card for card in card_query.all()}
     result = []
     for row in rows:
         request_id = links.get(row.id)
@@ -80,19 +87,27 @@ def learning_inputs(target_date: date, user_id: int = Query(..., ge=1),
         card = cards.get(card_id)
         if card_id is not None and card is None:
             raise HTTPException(503, "Linked classroom card is unavailable; original retained")
+        if card is not None and card.user_id != user_id:
+            raise HTTPException(409, "Linked card account differs; originals retained")
+        archive_date = target_date or (row.created_at.date() if row.created_at else None)
+        item = {"version": 1, "user_id": user_id, "daily_brief_id": row.id,
+            "client_request_id": request_id, "card_id": card.id if card is not None else None,
+            "target_date": archive_date.isoformat() if archive_date else None,
+            "archive_created_at": row.created_at.isoformat() if row.created_at else None, "brief": None}
+        if not include_body:
+            result.append(item)
+            continue
         brief = DailyBriefResponse.model_validate(row).model_dump(mode="json")
+        brief["prompt_questions"] = (row.prompt_question or "").splitlines()
         if card is not None:
-            if card.user_id != user_id:
-                raise HTTPException(409, "Linked card account differs; originals retained")
             raw = card.raw_json
             node = raw.get("data") if isinstance(raw, dict) else None
             node = node if isinstance(node, dict) else raw
             if not isinstance(node, dict) or not isinstance(node.get("key_concepts"), str) or not node["key_concepts"].strip():
                 raise HTTPException(503, "Linked card contents need repair")
             brief.update(node)
-        brief.update(user_id=user_id, target_date=target_date.isoformat())
-        result.append({"version": 1, "user_id": user_id, "daily_brief_id": row.id,
-            "client_request_id": request_id, "card_id": card.id if card is not None else None, "brief": brief})
+        brief.update(user_id=user_id, target_date=item["target_date"])
+        result.append({**item, "brief": brief})
     return result
 
 
