@@ -707,3 +707,36 @@ pushes or deployment occurred. Historical account provenance, production upgrade
 remote shared/object storage, external picker and unfinalized-recording recovery,
 true device change, whole-app capacity and classroom recall/TTFT remain open;
 the full goal stays active.
+
+
+### Coalesced Android history sync wakeups (2026-10-04)
+
+Repeated offline saves previously appended one WorkManager history scan per
+signal. A real Android 35 reproduction produced 100 unfinished scans from 100
+signals. LearningHistorySyncWorker and MeetingMemoSyncWorker now share a serial
+background check/append helper: an ENQUEUED/BLOCKED pass absorbs new signals;
+a RUNNING pass receives at most one waiting successor, preserving late writes.
+Account/module names, CONNECTED constraints, retry backoff, durable facts and UI
+behavior stay unchanged. No schema or dependency was added. Scheduling failures
+retain facts and startup/login can re-arm them. Existing old long chains still
+drain; this change prevents additional redundant scans, not compaction of the
+existing WorkManager database. Check/append assumes the current single app process.
+
+verify_android_sync_queue.ps1 passed two actual instrumentation tests: concurrent
+producers for two accounts/modules remained at one offline waiting pass each;
+a real running worker held behind the repository lock retained one successor
+while a real Room original remained intact. Cancellation allowed new scheduling.
+The PDF and meeting native recovery runners were then re-executed successfully,
+six phases each, including autonomous Elite recovery, real reboot/recording,
+late-edit preservation and uninstall/reinstall. All 123 JVM checks actually
+executed with zero failures/errors/skips on the first changed build; later
+restoration reused those unchanged results. Both APKs compiled.
+
+Latest default APK SHA-256:
+DA0B6AA25E82B488066208161A7D399A298B490CB27AD14765BC457F8A618CB8.
+Endpoints/probes were restored, fixture ports closed, emulator stopped; all
+runtime/logs stayed on D. No downloads, cloud calls, pushes or deployment.
+This is not a whole-app long-term capacity benchmark. PDF persisted URI grants
+still need verified-input/shared-reference retirement; historical ownership,
+production/remote-storage acceptance, true device change, external picker and
+classroom recall/TTFT remain open. The full goal stays active.

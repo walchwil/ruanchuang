@@ -4,10 +4,8 @@ import android.content.Context
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
-import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.help_stu_agent.data.db.AppDatabase
@@ -46,9 +44,7 @@ class MeetingMemoSyncWorker(context: Context, params: WorkerParameters) : Corout
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
-            WorkManager.getInstance(context).enqueueUniqueWork(
-                "meeting_memo_sync_$userId", ExistingWorkPolicy.APPEND_OR_REPLACE, request
-            )
+            enqueueHistorySync(context, "meeting_memo_sync_$userId", request)
         }
     }
 }
