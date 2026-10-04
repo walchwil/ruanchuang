@@ -13,6 +13,7 @@ from run.api.gateway_schemas import UserProfileRequest, RecommendRequest
 from skill.ebbinghaus_recommender import recommend_ebbinghaus_brief
 from skill.daily_briefing_generator import to_minimal_daily_brief_response
 from run.services.brief_inputs import owned_brief_pages
+from run.services.sparky_history import owned_link_pages, owned_link_payload, link_presentation_receipt
 
 router = APIRouter()
 project_root = str(Path(__file__).resolve().parents[2])
@@ -58,14 +59,25 @@ def _build_user_history_from_daily_briefs(*, user_id: int):
         for page in owned_brief_pages(user_id, include_body=False) for item in page]
     by_id = {item["daily_brief_id"]: item for item in remote}
     by_request = {item["client_request_id"]: item for item in remote if item["client_request_id"] is not None}
+    links = [] if os.getenv("LEARNING_DB_DISABLE") == "1" else [item for page in owned_link_pages(user_id) for item in page]
+    by_link = {item["id"]: item for item in links}
+    if len(by_link) != len(links): raise ValueError("Ambiguous SparkyLink history identity")
     if len(by_request) != sum(item["client_request_id"] is not None for item in remote):
         raise ValueError("Ambiguous classroom request identity")
-    candidates, seen = [], set()
+    candidates, seen, seen_links = [], set(), set()
     for path in paths:
         payload = _read_owned_brief(path, user_id)
         if payload is None:
             continue
         row_id, request_id = payload.get("daily_brief_id"), payload.get("_pdf_request_id")
+        link_id = link_presentation_receipt(path, user_id) if os.getenv("LEARNING_DB_DISABLE") != "1" else None
+        if link_id is not None:
+            if row_id is not None or request_id is not None or link_id not in by_link:
+                raise ValueError("SparkyLink receipt missing or conflicting; original retained")
+            if link_id in seen_links: continue
+            seen_links.add(link_id)
+            candidates.append({"path": path, "remote": None, "sparky": by_link[link_id], "viewed_at": int(os.path.getmtime(path))})
+            continue
         if row_id is not None and (type(row_id) is not int or row_id <= 0) or \
                 request_id is not None and (not isinstance(request_id, str) or not request_id):
             raise ValueError("Invalid local classroom receipt; original retained")
@@ -85,12 +97,19 @@ def _build_user_history_from_daily_briefs(*, user_id: int):
         # No original file mtime survived: archive time is the existing heuristic's fallback, not a view log.
         viewed_at = int(timestamp.replace(tzinfo=timestamp.tzinfo or timezone.utc).timestamp()) if timestamp else None
         candidates.append({"path": None, "remote": item, "viewed_at": viewed_at})
+    for item in links:
+        if item["id"] in seen_links: continue
+        stamp = datetime.fromisoformat(item["created_at"].replace("Z", "+00:00"))
+        candidates.append({"path": None, "remote": None, "sparky": item,
+            "viewed_at": int(stamp.replace(tzinfo=stamp.tzinfo or timezone.utc).timestamp())})
     candidates.sort(key=lambda item: item["viewed_at"] if item["viewed_at"] is not None else float("-inf"), reverse=True)
     history = [{"brief_id": i, "last_view_time": item["viewed_at"]} for i, item in enumerate(candidates) if item["viewed_at"] is not None]
     return history, len(candidates), candidates
 
 
 def _recommendation_payload(candidate, user_id):
+    if candidate.get("sparky") is not None:
+        return owned_link_payload(candidate["sparky"], user_id)
     item = candidate["remote"]
     if item is None:
         return _read_owned_brief(candidate["path"], user_id)
@@ -137,7 +156,7 @@ async def recommend_content(request: RecommendRequest):
 
 @router.get("/recommend")
 async def recommend_content_get(user_id: int = 3, limit: int = 1):
-    """基于已确认归属的文件与 SQL 简报生成推荐内容（艾宾浩斯曲线）。
+    """基于已确认归属的文件与 SQL DailyBrief/SparkyLink 生成推荐内容（艾宾浩斯曲线）。
 
     你希望的测试方式：curl 一下就能跑算法，不用每次手动拼 user_history。
     - user_id 默认 3
@@ -145,6 +164,7 @@ async def recommend_content_get(user_id: int = 3, limit: int = 1):
 
     保留文件 mtime 作为 last_view_time 的近似；仅存于 SQL 的记录回退到归档时间。
     先分页读取 SQL 元数据，选中后才读取正文；可信回执关联的卡片提供当前正文。
+    SparkyLink 文件只通过显式请求回执与文件哈希关联 SQL 快照，不按日期或文字合并。
 
     返回：
     - limit=1 时：直接返回 1 篇简报（posterior_insight/key_concepts/prompt_questions/created_at）。

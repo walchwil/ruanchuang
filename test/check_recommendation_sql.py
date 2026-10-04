@@ -15,6 +15,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from DB.auth import secure_routes
 from run.services import brief_inputs
+from run.services import sparky_history
 
 
 class SqlRecommendationCheck(unittest.TestCase):
@@ -25,6 +26,7 @@ class SqlRecommendationCheck(unittest.TestCase):
     def setUp(self):
         fixture.ClassroomInputsCheck.setUp(self)
         self.enterContext(patch.object(brief_inputs, "requests_session_for_url", return_value=self.connection))
+        self.enterContext(patch.object(sparky_history, "requests_session_for_url", return_value=self.connection))
         app = FastAPI()
         self.namespace = attach_recommendations(app, self.root)
         secure_routes(app, gateway=True)

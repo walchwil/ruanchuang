@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -90,6 +91,7 @@ def generate_owned_link(request, project_root, generator):
             archive = json.loads(path.read_text(encoding="utf-8"))
             if archive["request"] != request:
                 raise ValueError("SparkyLink request identity reused for different inputs")
+            _bind_link_presentation(archive, project_root)
             return archive["payload"], str(path)
         result = generator(date_a=request["date_a"], date_b=request["date_b"], user_id=owner,
             force_regen=bool(request.get("force_regen")), save_to_file=bool(request.get("save_to_file", True)),
@@ -105,8 +107,93 @@ def generate_owned_link(request, project_root, generator):
         if not payload["insight"] and not payload["concepts"]:
             raise RuntimeError("Empty SparkyLink generator response")
         directory.mkdir(parents=True, exist_ok=True)
-        _atomic_write_json(str(path), {"request": request, "payload": payload})
+        archive = {"request": request, "payload": payload}
+        presentation = Path(result.get("archived_at") or "")
+        directory_root = (Path(project_root) / "data/daily_briefs").resolve()
+        if result.get("archived_at") and presentation.resolve().parent == directory_root and presentation.is_file():
+            try:
+                raw = presentation.read_bytes()
+                if type(briefing.get("user_id")) is int and briefing["user_id"] == owner and json.loads(raw) == briefing:
+                    archive["presentation"] = {"name": presentation.name, "sha256": hashlib.sha256(raw).hexdigest()}
+            except (OSError, ValueError, UnicodeError):
+                # The accepted result survives an unavailable optional presentation copy.
+                pass
+        _atomic_write_json(str(path), archive)
+        _bind_link_presentation(archive, project_root)
         return payload, str(path)
+
+
+def _bind_link_presentation(archive, project_root):
+    binding = archive.get("presentation")
+    if binding is None: return
+    name = binding["name"]
+    if not isinstance(name, str) or Path(name).name != name or not name.endswith(".json"):
+        raise ValueError("Invalid SparkyLink presentation path; original retained")
+    path = Path(project_root) / "data/daily_briefs" / name
+    if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == binding["sha256"]:
+        _atomic_write_json(str(path) + ".recommendation", {"version": 1, "user_id": archive["payload"]["user_id"],
+            "id": archive["payload"]["id"], "sha256": binding["sha256"]})
+
+
+def link_presentation_receipt(path, user_id):
+    receipt = Path(str(path) + ".recommendation")
+    if not receipt.exists(): return None
+    item = json.loads(receipt.read_text(encoding="utf-8"))
+    if not isinstance(item, dict) or type(item.get("version")) is not int or item["version"] != 1 or \
+            type(item.get("user_id")) is not int or item["user_id"] != user_id or \
+            not isinstance(item.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", item["id"]) or \
+            not isinstance(item.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", item["sha256"]):
+        raise ValueError("Invalid SparkyLink presentation receipt; original retained")
+    # A new file version is independent until a new accepted request explicitly binds it.
+    return item["id"] if hashlib.sha256(Path(path).read_bytes()).hexdigest() == item["sha256"] else None
+
+
+def _link_order(item, user_id):
+    if not isinstance(item, dict) or type(item.get("user_id")) is not int or item["user_id"] != user_id or \
+            not isinstance(item.get("id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", item["id"]):
+        raise ValueError("SparkyLink history identity differs")
+    for field in ("date_a", "date_b"):
+        if not isinstance(item.get(field), str) or date.fromisoformat(item[field]).isoformat() != item[field]:
+            raise ValueError("Invalid SparkyLink history date")
+    if not isinstance(item.get("created_at"), str): raise ValueError("SparkyLink archive time missing")
+    stamp = datetime.fromisoformat(item["created_at"].replace("Z", "+00:00"))
+    return stamp.replace(tzinfo=stamp.tzinfo or timezone.utc).astimezone(timezone.utc), item["id"]
+
+
+def owned_link_pages(user_id):
+    base = api_base_url()
+    params = {"user_id": user_id, "limit": 100}
+    cursor = None
+    with requests_session_for_url(base) as session:
+        while True:
+            response = session.get(f"{base}/sparky-links", params=params, timeout=10)
+            response.raise_for_status()
+            page = response.json()
+            if not isinstance(page, list) or len(page) > 100: raise ValueError("Invalid SparkyLink history page")
+            for item in page:
+                order = _link_order(item, user_id)
+                if cursor is not None and order >= cursor or "insight" in item or "concepts" in item:
+                    raise ValueError("SparkyLink metadata cursor or projection differs")
+                cursor = order
+            yield page
+            if len(page) < 100: break
+            params.update(before_created_at=page[-1]["created_at"], before_id=page[-1]["id"])
+
+
+def owned_link_payload(item, user_id):
+    _link_order(item, user_id)
+    base = api_base_url()
+    with requests_session_for_url(base) as session:
+        response = session.get(f"{base}/sparky-links/{item['id']}", params={"user_id": user_id}, timeout=10)
+        response.raise_for_status()
+        payload = response.json()
+    _link_order(payload, user_id)
+    if any(payload.get(field) != item[field] for field in ("id", "user_id", "date_a", "date_b", "created_at")) or \
+            not isinstance(payload.get("insight"), str) or not isinstance(payload.get("concepts"), str) or \
+            not (payload["insight"].strip() or payload["concepts"].strip()):
+        raise ValueError("Selected SparkyLink history changed or body unavailable")
+    return {"user_id": user_id, "posterior_insight": payload["insight"], "key_concepts": payload["concepts"],
+        "created_at": payload["created_at"], "prompt_questions": []}
 
 
 def persist_link_archive(path):

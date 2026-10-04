@@ -291,6 +291,41 @@ store.run(sys.argv[3],generate)
         self.assertEqual(self.client.get("/api/v1/daily-briefs/learning-inputs", headers=self.headers,
             params={"user_id": 2, "target_date": "2026-10-01"}).status_code, 403)
 
+    def test_sparky_metadata_cursor_and_selected_body_are_compatible(self):
+        from database import SessionLocal, SparkyLinkSnapshot
+        from datetime import datetime, date
+        from sqlalchemy import event
+        with SessionLocal() as db:
+            db.add_all([SparkyLinkSnapshot(id=f"mysql-sparky-{i:03d}", user_id=1, date_a=date(2026, 10, 2),
+                date_b=date(2026, 10, 3), created_at=datetime(2026, 10, 4), insight="长摘要" * 5000,
+                concepts="长正文" * 5000) for i in range(103)])
+            db.commit()
+        statements = []
+        capture = lambda conn, cursor, sql, params, ctx, many: statements.append(sql)
+        event.listen(self.engine, "before_cursor_execute", capture)
+        try:
+            params = {"user_id": 1, "date_a": "2026-10-02", "date_b": "2026-10-03"}
+            first = self.client.get("/api/v1/sparky-links", headers=self.headers, params=params)
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertEqual(len(first.json()), 100)
+            cursor = first.json()[-1]
+            second = self.client.get("/api/v1/sparky-links", headers=self.headers,
+                params={**params, "before_created_at": cursor["created_at"], "before_id": cursor["id"]})
+            self.assertEqual(second.status_code, 200, second.text)
+            self.assertEqual(len(second.json()), 3)
+            self.assertEqual(len({row["id"] for row in first.json() + second.json()}), 103)
+            selects = [sql for sql in statements if "FROM sparky_link_snapshots" in sql]
+            self.assertEqual(len(selects), 2)
+            self.assertTrue(all(".concepts" not in sql.split("FROM")[0] and ".insight" not in sql.split("FROM")[0] for sql in selects))
+        finally:
+            event.remove(self.engine, "before_cursor_execute", capture)
+        result = self.client.get("/api/v1/sparky-links/" + cursor["id"], headers=self.headers, params={"user_id": 1})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["concepts"], "长正文" * 5000)
+        import utils
+        foreign = {"Authorization": "Bearer " + utils.create_access_token({"sub": "mysql-2@test", "user_id": 2})}
+        self.assertEqual(self.client.get("/api/v1/sparky-links/" + cursor["id"], headers=foreign, params={"user_id": 2}).status_code, 404)
+
     def test_reflection_receipt_compare_and_set_retry_and_later_edit(self):
         from run.services.card_reflections import digest
         body = {"id": "mysql-reflected-card", "user_id": 1, "created_at": "2026-10-01T00:00:00Z",

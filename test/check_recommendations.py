@@ -21,6 +21,7 @@ from DB.auth import secure_routes
 from skill.ebbinghaus_recommender import recommend_ebbinghaus_brief
 from skill.briefing_storage import to_minimal_daily_brief_response
 from run.services.brief_inputs import owned_brief_pages
+from run.services.sparky_history import owned_link_pages, owned_link_payload, link_presentation_receipt
 
 
 def attach_recommendations(app, directory):
@@ -30,6 +31,7 @@ def attach_recommendations(app, directory):
     if {node.name for node in selected} != names: raise RuntimeError("Recommendation route inventory changed")
     namespace = dict(router=app, project_root=str(directory), os=os, glob=glob, json=json, asyncio=asyncio,
         datetime=datetime, timezone=timezone, closing=closing, owned_brief_pages=owned_brief_pages,
+        owned_link_pages=owned_link_pages, owned_link_payload=owned_link_payload, link_presentation_receipt=link_presentation_receipt,
         HTTPException=HTTPException, recommend_ebbinghaus_brief=recommend_ebbinghaus_brief,
         to_minimal_daily_brief_response=to_minimal_daily_brief_response)
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(ROOT / "run/api/recommendations.py"), "exec"), namespace)
