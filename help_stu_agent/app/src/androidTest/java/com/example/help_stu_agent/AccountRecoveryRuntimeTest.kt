@@ -17,6 +17,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,7 +31,7 @@ import java.util.UUID
 /** Real Android Room/files/DataStore/JWT/Retrofit/Coil against the isolated real SQL API. */
 @RunWith(AndroidJUnit4::class)
 class AccountRecoveryRuntimeTest {
-    /** Invoked twice by the script, with a real adb uninstall/reinstall between phases. */
+    /** Seed/restore use separate installations: uninstall/reinstall or two independent Android devices. */
     @Test fun realReinstallRestoresThroughProductionRepositories() = runBlocking {
         require(BackendEndpoints.learning == "http://10.0.2.2:18000/")
         val phase = InstrumentationRegistry.getArguments().getString("reinstallPhase")
@@ -64,6 +65,12 @@ class AccountRecoveryRuntimeTest {
         val ideaId = "native-reinstall-idea"
         val cardBody = """{"key_concepts":"reinstall lesson","user_reflect":"reinstall reflection"}"""
         val treeBody = """{"id":"root","title":"reinstall tree","children":[{"id":"node","title":"课堂节点"}]}"""
+        val bitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+        val imageBytes = try {
+            bitmap.eraseColor(Color.BLUE)
+            ByteArrayOutputStream().also { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }.toByteArray()
+        } finally { bitmap.recycle() }
+        val imageData = "data:image/png;base64," + Base64.getEncoder().encodeToString(imageBytes)
         try {
             login(1)
             if (phase == "seed") {
@@ -71,7 +78,7 @@ class AccountRecoveryRuntimeTest {
                 val treeId = trees.saveAndSyncNewTree(1, null, "native-reinstall-tree", "lecture.pdf", null, "reinstall tree", treeBody)
                 ideas.saveFromBackendJson("""[{"user_id":1,"created_at":"2026-10-04T08:00:00Z",
                     "elite_idea_cards":[{"card_index":0,"snapshot_id":"$ideaId","origin_concept":"physics","meta_idea_name":"reinstall idea","meta_explanation":"saved explanation"}],
-                    "elite_idea_cases":[{"card_index":0,"case_title":"reinstall case","case_content":"saved reinstall case"}]}]""", 1, "user1_native-reinstall_elite_ideas_db.json")
+                    "elite_idea_cases":[{"card_index":0,"case_title":"reinstall case","case_content":"saved reinstall case","image_data_url":"$imageData"}]}]""", 1, "user1_native-reinstall_elite_ideas_db.json")
                 assertTrue(db.knowledgeCardDao().getById(cardId)!!.serverSynced)
                 assertTrue(db.knowledgeTreeDao().getById(treeId)!!.serverSynced)
                 assertTrue(db.eliteIdeaDao().getById(ideaId)!!.serverSynced)
@@ -88,10 +95,23 @@ class AccountRecoveryRuntimeTest {
                 val restored = ideas.getById(ideaId)!!
                 val instance = Gson().fromJson(restored.instancesJson, JsonArray::class.java)[0].asJsonObject
                 assertEquals("saved reinstall case", instance.get("description").asString)
+                val imageUrl = instance.get("image_url").asString
+                AuthenticatedHttp.client.newCall(okhttp3.Request.Builder().url(imageUrl).build()).execute().use { reply ->
+                    assertEquals(200, reply.code)
+                    assertArrayEquals(imageBytes, reply.body!!.bytes())
+                }
+                val imageResult = context.imageLoader.execute(ImageRequest.Builder(context).data(imageUrl)
+                    .memoryCachePolicy(CachePolicy.DISABLED).diskCachePolicy(CachePolicy.DISABLED).build())
+                assertTrue("Owned image did not restore through the actual application Coil loader", imageResult is SuccessResult)
+                assertEquals(2, (imageResult as SuccessResult).drawable.intrinsicWidth)
                 login(2)
                 assertNull(cards.getById(cardId))
                 assertNull(trees.loadJsonById(tree.id))
                 assertNull(ideas.getById(ideaId))
+                val otherAccountUrl = imageUrl.toHttpUrl().newBuilder().setQueryParameter("user_id", "2").build()
+                AuthenticatedHttp.client.newCall(okhttp3.Request.Builder().url(otherAccountUrl).build()).execute().use { reply ->
+                    assertEquals("Another account must not read the image bytes", 404, reply.code)
+                }
                 session.clearUserSession()
             }
         } catch (failure: Throwable) {

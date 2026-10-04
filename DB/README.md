@@ -768,3 +768,19 @@ No real system-picker navigation, production rollout, remote multi-host
 storage, historical account recovery, long-term whole-app capacity or classroom
 semantic recall/TTFT acceptance is implied by these checks. The root handoff
 records the remaining deployment gates.
+
+### Independent Android device recovery (2026-10-04)
+
+`test/verify_android_device_transfer.ps1` passed seed/restore on two independent
+Android 35 AVDs with different Android IDs and no private-storage transfer.
+The source saved and received SQL acknowledgement for a tree, card and Elite
+idea with a PNG, then went offline and its app was force-stopped. A fresh
+destination login restored bodies and image bytes through the real API and
+application Coil loader. Another account could not read the bodies or image
+(404). Source private markers remained present until test cleanup. The first
+run's foreign-image check was rejected by the client's owner guard; the final
+run uses the current account query parameter and verifies the server's 404.
+
+The default production-source APK hash is unchanged. JVM results were reused,
+not rerun. These are two virtual Android devices; physical phones/OEM behavior,
+production legacy migration and other features' two-device flows remain open.
