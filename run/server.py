@@ -35,6 +35,7 @@ from skill.screenshot_analyzer import (
 )
 from skill.recommendation_engine import analyze_user_profile, generate_recommendations
 from skill.meeting_transcriber import transcribe_audio_file
+from run.services.meeting_transcriptions import pending_meeting_transcriptions, resume_meeting_transcription
 from skill.query_rewriter import semantic_rewrite
 from skill.config import UPLOAD_DIR
 from run.api.gateway_schemas import (
@@ -279,20 +280,29 @@ async def _start_elite_history_replay():
                 pending += [("handout", job_id) for job_id in await asyncio.to_thread(PDF_DERIVATIVES.inputs.pending_ids)]
                 pending += [("brief", job_id) for job_id in await asyncio.to_thread(PDF_DERIVATIVES.pending_briefs)]
                 pending += [("elite", filename) for filename in await asyncio.to_thread(pending_elite_generations, ELITE_IDEAS_DIR)]
+                meetings = await asyncio.to_thread(pending_meeting_transcriptions, project_root)
+                if meetings:
+                    offset = recovery_round % len(meetings)
+                    pending += [("meeting", path) for path in meetings[offset:] + meetings[:offset]]
                 # Rotate priorities so a sustained tree backlog cannot starve accepted derivatives.
-                kinds = ("tree", "handout", "brief", "elite")
+                kinds = ("tree", "handout", "brief", "elite", "meeting")
                 priorities = kinds[recovery_round % len(kinds):] + kinds[:recovery_round % len(kinds)]
                 recovery_round += 1
                 for kind, job_id in sorted(pending, key=lambda item: priorities.index(item[0])):
                     if kind == "tree":
                         if job_id not in pdf_tasks and len(pdf_tasks) + len(derivative_tasks) < 2:
                             pdf_tasks[job_id] = asyncio.create_task(asyncio.to_thread(_run_knowledge_tree_job, job_id))
+                            pdf_tasks[job_id].add_done_callback(lambda done: None if done.cancelled() else done.exception())
                         continue
                     key = (kind, job_id)
                     if key not in derivative_tasks and len(pdf_tasks) + len(derivative_tasks) < 2:
                         run_job = (_run_handout_job if kind == "handout" else
-                                   _run_pdf_brief_job if kind == "brief" else _run_elite_generation_job)
+                                   _run_pdf_brief_job if kind == "brief" else
+                                   _run_elite_generation_job if kind == "elite" else
+                                   lambda path: resume_meeting_transcription(path, transcribe_audio_file))
                         derivative_tasks[key] = asyncio.create_task(asyncio.to_thread(run_job, job_id))
+                        # Collect errors even when shutdown occurs before the next polling round.
+                        derivative_tasks[key].add_done_callback(lambda done: None if done.cancelled() else done.exception())
                 results = await asyncio.gather(
                     asyncio.to_thread(replay_owned_files, ELITE_IDEAS_DIR, _elite_ideas_image_data_url, _elite_ideas_image_url),
                     asyncio.to_thread(replay_link_archives, project_root),

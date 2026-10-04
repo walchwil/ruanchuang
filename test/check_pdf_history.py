@@ -112,7 +112,7 @@ class PdfHistoryCheck(unittest.TestCase):
 
     def server_app(self, startup=False):
         app = FastAPI()
-        namespace = dict(app=app, Optional=Optional, BaseModel=BaseModel, asyncio=asyncio,
+        namespace = dict(pending_meeting_transcriptions=lambda *args: [], app=app, Optional=Optional, BaseModel=BaseModel, asyncio=asyncio,
             BackgroundTasks=BackgroundTasks, UploadFile=UploadFile, File=File, Form=Form, Query=Query,
             HTTPException=HTTPException, JSONResponse=JSONResponse, PDF_JOBS=self.store,
             PdfJobConflict=PdfJobConflict, process_bytes_to_knowledge_tree=self.generator,

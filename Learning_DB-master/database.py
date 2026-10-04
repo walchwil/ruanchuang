@@ -23,7 +23,9 @@ engine_kwargs = {"pool_pre_ping": True}
 if DATABASE_URL.startswith("sqlite"):
     from sqlalchemy.pool import StaticPool
 
-    engine_kwargs.update(connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    engine_kwargs.update(connect_args={"check_same_thread": False})
+    if DATABASE_URL in {"sqlite://", "sqlite:///:memory:"}:
+        engine_kwargs["poolclass"] = StaticPool
 engine = create_engine(DATABASE_URL, **engine_kwargs)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -388,6 +390,14 @@ class MeetingMemo(Base):
     updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
     user = relationship("UserInformation")
+
+
+class MeetingMemoTombstone(Base):
+    """Deletion intent survives a missing memo and late generation retries."""
+    __tablename__ = "meeting_memo_tombstones"
+    user_id = Column(Integer, ForeignKey("user_information.id"), primary_key=True)
+    memo_id = Column(String(64), primary_key=True)
+    deleted_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
 
 class EliteIdeaSnapshot(Base):

@@ -68,14 +68,14 @@ class MeetingMinutesRepository internal constructor(
         syncMutex.withLock { action() }
     }
 
-    suspend fun getById(id: String): MeetingMinutesEntity? = withStorageLock {
+    suspend fun getById(id: String, forceRemote: Boolean = false): MeetingMinutesEntity? = withStorageLock {
         val local = dao.getById(id)
         val activeUser = currentUserId()
         if (local?.pendingDelete == true ||
             (local != null && local.userId != activeUser)) return@withStorageLock null
         // 待上传正文是本地事实记录，不能被较旧的缓存覆盖。
         val resolved = local?.let { if (hasFullPayload(it)) it else resolveCachedPayload(it) }
-        if (resolved != null && hasFullPayload(resolved)) return@withStorageLock resolved
+        if (!forceRemote && resolved != null && hasFullPayload(resolved)) return@withStorageLock resolved
 
         val userId = activeUser ?: local?.userId ?: return@withStorageLock resolved
         val remote = try {
@@ -83,9 +83,9 @@ class MeetingMinutesRepository internal constructor(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            return@withStorageLock resolved
+            return@withStorageLock if (forceRemote) null else resolved
         }
-        if (remote.user_id != userId || currentUserId() != userId) return@withStorageLock null
+        if (remote.id != id || remote.user_id != userId || currentUserId() != userId) return@withStorageLock null
         val entity = remote.toEntity(audioLocalPath = local?.audioLocalPath)
         persistSummaryAndCache(entity)
         entity
@@ -280,11 +280,22 @@ class MeetingMinutesRepository internal constructor(
 
     private suspend fun upload(entity: MeetingMinutesEntity): Boolean = try {
         if (currentUserId() != entity.userId) false else {
-            api.upsertMeetingMemo(entity.toRequest())
-            true
+            val saved = api.upsertMeetingMemo(entity.toRequest())
+            if (saved.id != entity.id || saved.user_id != entity.userId) throw IOException("Meeting acknowledgement differs")
+            currentUserId() == entity.userId
         }
     } catch (cancelled: CancellationException) {
         throw cancelled
+    } catch (error: retrofit2.HttpException) {
+        val receipt = runCatching { Gson().fromJson(error.response()?.errorBody()?.string(),
+            com.google.gson.JsonObject::class.java).getAsJsonObject("detail") }.getOrNull()
+        val expected = Gson().toJsonTree(mapOf("user_id" to entity.userId, "id" to entity.id, "deleted" to true))
+        if (error.code() == 410 && receipt == expected) {
+            dao.deleteById(entity.id)
+            cacheFile(entity.id).delete()
+            cancelTranscription(entity.id)
+        }
+        false
     } catch (_: Exception) {
         false
     }

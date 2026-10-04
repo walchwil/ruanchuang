@@ -40,7 +40,7 @@ def attach_photo_routes(app, directory, audit, audit_lock):
     def noop(*args, **kwargs): pass
     derivatives = PdfDerivativeStore(data / "unused-pdf")
     # Actual shared startup loop, including its real photo outbox; unrelated workflows are omitted.
-    namespace = dict(app=app, router=app, asyncio=asyncio, Optional=Optional,
+    namespace = dict(pending_meeting_transcriptions=lambda *args: [], app=app, router=app, asyncio=asyncio, Optional=Optional,
         UploadFile=UploadFile, File=File, Form=Form, HTTPException=HTTPException,
         generate_owned_photo=generate_owned_photo, try_persist_photo_archive=try_persist_photo_archive,
         process_screenshot=process_screenshot, extract_all_info_from_screenshot_bytes=analyze,

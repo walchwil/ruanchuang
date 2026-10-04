@@ -1,0 +1,88 @@
+[
+  {
+    "raw": "  \n ",
+    "expected": {
+      "topic": "",
+      "summary": "",
+      "points": [],
+      "conclusions": [],
+      "todos": [],
+      "rawText": ""
+    }
+  },
+  {
+    "raw": "# 会议纪要\n## 会议主题\n**课堂**\nignored second topic\n## 核心观点\n1. **概念**\n- 支撑\n**【老师】**\n延续\n2. __重复__\n3. 重复\n## 达成的结论\n- 结论\n* 结论\n## 待办事项\n1. 复习\n- 复习\n*纪要整理人：老师\n*整理日期：今天",
+    "expected": {
+      "topic": "课堂",
+      "summary": "本次会议主题为“课堂”。会议围绕概念\n• 支撑\n延续；重复；重复等核心内容展开。并形成了后续待办安排。",
+      "points": [
+        "概念\n• 支撑\n延续",
+        "重复"
+      ],
+      "conclusions": [
+        "结论"
+      ],
+      "todos": [
+        "复习"
+      ],
+      "rawText": "# 会议纪要\n## 会议主题\n**课堂**\nignored second topic\n## 核心观点\n1. **概念**\n- 支撑\n**【老师】**\n延续\n2. __重复__\n3. 重复\n## 达成的结论\n- 结论\n* 结论\n## 待办事项\n1. 复习\n- 复习\n*纪要整理人：老师\n*整理日期：今天"
+    }
+  },
+  {
+    "raw": "no sections\nplain transcript",
+    "expected": {
+      "topic": "",
+      "summary": "",
+      "points": [],
+      "conclusions": [],
+      "todos": [],
+      "rawText": "no sections\nplain transcript"
+    }
+  },
+  {
+    "raw": "## 核心观点 extra\n- 无编号\n* 第二个子项\n【老师】忽略\n1. 一级\n## 待办事项\n__跟进__\n## 核心观点\n其他段落\n---\n更多内容",
+    "expected": {
+      "topic": "",
+      "summary": "会议围绕• 无编号\n• 第二个子项；一级；其他段落\n更多内容等核心内容展开。并形成了后续待办安排。",
+      "points": [
+        "• 无编号\n• 第二个子项",
+        "一级",
+        "其他段落\n更多内容"
+      ],
+      "conclusions": [],
+      "todos": [
+        "跟进"
+      ],
+      "rawText": "## 核心观点 extra\n- 无编号\n* 第二个子项\n【老师】忽略\n1. 一级\n## 待办事项\n__跟进__\n## 核心观点\n其他段落\n---\n更多内容"
+    }
+  },
+  {
+    "raw": " \r\n## 会议主题\r\n  1.数学😀  \r\n## 核心观点\r\n1.无空格\r\n2. 有空格\r\n## 达成的结论\r\n**完成** \r\n",
+    "expected": {
+      "topic": "数学😀",
+      "summary": "本次会议主题为“数学😀”。会议围绕无空格；有空格等核心内容展开。",
+      "points": [
+        "无空格",
+        "有空格"
+      ],
+      "conclusions": [
+        "完成"
+      ],
+      "todos": [],
+      "rawText": "## 会议主题\r\n  1.数学😀  \r\n## 核心观点\r\n1.无空格\r\n2. 有空格\r\n## 达成的结论\r\n**完成**"
+    }
+  },
+  {
+    "raw": "## 核心观点\n١. 数字\n2. Second continued\n3.　无ASCII空格\n- 　子项",
+    "expected": {
+      "topic": "",
+      "summary": "会议围绕١. 数字\nSecond continued\n无ASCII空格\n• 子项等核心内容展开。",
+      "points": [
+        "١. 数字\nSecond continued\n无ASCII空格\n• 子项"
+      ],
+      "conclusions": [],
+      "todos": [],
+      "rawText": "## 核心观点\n١. 数字\n2. Second continued\n3.　无ASCII空格\n- 　子项"
+    }
+  }
+]

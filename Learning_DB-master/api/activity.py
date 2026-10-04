@@ -3,7 +3,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session, defer
 from sqlalchemy import and_, or_
 from database import AppUsageLog, get_db
-from database import ReviewLog, MeetingMemo
+from database import ReviewLog, MeetingMemo, MeetingMemoTombstone, UserInformation
+from sqlalchemy.exc import IntegrityError
 from typing import List, Optional
 from datetime import datetime
 from sqlalchemy import func
@@ -46,7 +47,32 @@ def get_usage_stats(user_id: int, db: Session = Depends(get_db)):
 @router.post("/meeting-memos", response_model=MeetingMemoResponse)
 def upsert_meeting_memo(payload: MeetingMemoBase, db: Session = Depends(get_db)):
     """幂等保存会议纪要；移动端可在网络恢复后重复同步。"""
-    memo = db.query(MeetingMemo).filter(MeetingMemo.id == payload.id).first()
+    return _save_meeting_memo(payload, db, initial=False)
+
+
+@router.post("/meeting-memos/initial", response_model=MeetingMemoResponse)
+def create_initial_meeting_memo(payload: MeetingMemoBase, db: Session = Depends(get_db)):
+    """Replay an accepted transcription without replacing subsequent user edits."""
+    return _save_meeting_memo(payload, db, initial=True)
+
+
+def _lock_meeting_owner(db, owner):
+    # A no-op UPDATE obtains a transaction write lock on both SQLite and MySQL.
+    # ponytail: meeting writes serialize per account; narrow to memo locks if measured throughput requires it.
+    if not db.query(UserInformation).filter(UserInformation.id == owner).update(
+        {UserInformation.id: UserInformation.id}, synchronize_session=False):
+        raise HTTPException(404, "Meeting account not found")
+
+
+def _reject_deleted_memo(db, owner, memo_id):
+    if db.get(MeetingMemoTombstone, (owner, memo_id), with_for_update=True) is not None:
+        raise HTTPException(410, {"id": memo_id, "user_id": owner, "deleted": True})
+
+
+def _save_meeting_memo(payload, db, initial):
+    _lock_meeting_owner(db, payload.user_id)
+    _reject_deleted_memo(db, payload.user_id, payload.id)
+    memo = db.query(MeetingMemo).filter(MeetingMemo.id == payload.id).with_for_update().first()
     now = datetime.utcnow()
     values = payload.dict(exclude={"created_at", "updated_at"}, exclude_unset=True)
 
@@ -60,11 +86,16 @@ def upsert_meeting_memo(payload: MeetingMemoBase, db: Session = Depends(get_db))
     else:
         if memo.user_id != payload.user_id:
             raise HTTPException(status_code=409, detail="Meeting memo belongs to another user")
-        for key, value in values.items():
-            setattr(memo, key, value)
-        memo.updated_at = now
+        if not initial:
+            for key, value in values.items():
+                setattr(memo, key, value)
+            memo.updated_at = now
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(409, "Meeting identity already exists") from error
     db.refresh(memo)
     return memo
 
@@ -114,13 +145,24 @@ def get_meeting_memo(memo_id: str, user_id: Optional[int] = Query(None), db: Ses
 
 @router.delete("/meeting-memos/{memo_id}")
 def delete_meeting_memo(memo_id: str, user_id: Optional[int] = Query(None), db: Session = Depends(get_db)):
+    user_id = user_id if user_id is not None else db.info.get("user_id")
+    if not memo_id or len(memo_id) > 64:
+        raise HTTPException(422, "Invalid meeting identity")
+    if user_id is not None:
+        _lock_meeting_owner(db, user_id)
     query = db.query(MeetingMemo).filter(MeetingMemo.id == memo_id)
     if user_id is not None:
         query = query.filter(MeetingMemo.user_id == user_id)
-    memo = query.first()
+    memo = (query.with_for_update() if user_id is not None else query).first()
+    if user_id is None and memo is not None:
+        user_id = memo.user_id
+        _lock_meeting_owner(db, user_id)
+        memo = query.populate_existing().with_for_update().first()
+    if user_id is not None and db.get(MeetingMemoTombstone, (user_id, memo_id), with_for_update=True) is None:
+        db.add(MeetingMemoTombstone(user_id=user_id, memo_id=memo_id))
     if memo is not None:
         db.delete(memo)
-        db.commit()
+    db.commit()
     return {"id": memo_id, "deleted": memo is not None}
 
 

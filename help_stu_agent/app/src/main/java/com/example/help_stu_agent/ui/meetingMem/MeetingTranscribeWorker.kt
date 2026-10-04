@@ -29,11 +29,9 @@ import androidx.work.OneTimeWorkRequest
 import androidx.work.WorkManager
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.asRequestBody
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -117,6 +115,11 @@ class MeetingTranscribeWorker(
             val status = extractField(responseBody, "status")
             val minutesMarkdown = extractField(responseBody, "minutes")
 
+            if (status == "deleted") {
+                meetingAudioStorage(applicationContext).discardTask(memoId)
+                return@withContext Result.success(workDataOf(KEY_MEMO_ID to memoId, KEY_TRACE_ID to traceId))
+            }
+
             if (status != "success" || minutesMarkdown.isBlank()) {
                 throw IOException("Transcription response incomplete")
             }
@@ -129,10 +132,6 @@ class MeetingTranscribeWorker(
                 )
             )
 
-            val parsed = parseMeetingMinutesMarkdown(minutesMarkdown)
-            val pointsJson = JSONArray(parsed.points).toString()
-            val todosJson = JSONArray(parsed.todos).toString()
-
             setProgress(
                 workDataOf(
                     KEY_STAGE to "Saving",
@@ -141,18 +140,10 @@ class MeetingTranscribeWorker(
                 )
             )
 
-            val saved = saveToDatabase(
-                memoId = memoId,
-                ownerId = ownerId,
-                audioPath = audioPath,
-                text = parsed.rawText,
-                summary = parsed.summary,
-                pointsJson = pointsJson,
-                todosJson = todosJson,
-                minutesMarkdown = minutesMarkdown,
-                topic = parsed.topic,
-                traceId = traceId
-            ) ?: return@withContext Result.success(workDataOf(KEY_MEMO_ID to memoId, KEY_TRACE_ID to traceId))
+            val repository = MeetingMinutesRepository(dao, applicationContext)
+            // The gateway committed SQL before acknowledging. Read its current version, preserving later edits.
+            val saved = repository.getById(memoId, forceRemote = true)
+                ?: return@withContext Result.retry()
             completeMeetingAudio(applicationContext, saved, audioPath)
 
             setProgress(
@@ -199,6 +190,8 @@ class MeetingTranscribeWorker(
             .setType(MultipartBody.FORM)
             .addFormDataPart("user_id", ownerId.toString())
             .addFormDataPart("client_request_id", memoId)
+            .addFormDataPart("duration", inputData.getLong(KEY_DURATION, 0L).toString())
+            .addFormDataPart("course_name", inputData.getString(KEY_COURSE_NAME).orEmpty())
             .addFormDataPart("file", uploadPayload.fileName, uploadPayload.body)
             .build()
         val expectedHash = File(audioPath).sha256()
@@ -268,33 +261,6 @@ class MeetingTranscribeWorker(
             val jo = JSONObject(t)
             jo.optString(fieldName, "")
         }.getOrElse { "" }
-    }
-
-    private suspend fun saveToDatabase(
-        memoId: String,
-        ownerId: Int,
-        audioPath: String,
-        text: String,
-        summary: String,
-        pointsJson: String,
-        todosJson: String,
-        minutesMarkdown: String,
-        topic: String,
-        traceId: String
-    ): MeetingMinutesEntity? {
-        val db = AppDatabase.getInstance(applicationContext)
-        val repository = MeetingMinutesRepository(db.meetingMinutesDao(), applicationContext)
-        val audioFile = File(audioPath)
-        val entity = MeetingMinutesEntity(
-            id = memoId, userId = ownerId, rawText = text, summary = summary,
-            pointsJson = pointsJson, todosJson = todosJson, minutesMarkdown = minutesMarkdown,
-            audioFileName = audioFile.name, audioFileSize = audioFile.length(), audioLocalPath = audioPath,
-            courseName = inputData.getString(KEY_COURSE_NAME).orEmpty(), topic = topic,
-            duration = inputData.getLong(KEY_DURATION, 0L)
-        )
-        if (!repository.save(entity, requiresAudioTask = inputData.getString(KEY_MEMO_ID) != null)) return null
-        Log.d(TAG_MEETING_TRANSCRIBE, "Saved transcript: id=${entity.id}, userId=$ownerId, traceId=$traceId")
-        return entity // Room failures propagate; never dispose of the only input on a failed save.
     }
 
 }

@@ -18,13 +18,14 @@ project_root = str(Path(__file__).resolve().parents[2])
 
 @router.post("/meeting_transcribe")
 async def meeting_transcribe(file: UploadFile = File(...), user_id: Optional[int] = Form(None, ge=1),
-    client_request_id: Optional[str] = Form(None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")):
+    client_request_id: Optional[str] = Form(None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"),
+    duration: int = Form(0, ge=0, le=2147483647), course_name: str = Form("", max_length=255)):
     """接收音频文件，转发到转录服务器，返回会议纪要"""
     if client_request_id is not None:
         if user_id is None: raise HTTPException(422, "Audio account is required")
         try:
             return await asyncio.to_thread(transcribe_owned_audio, file.file, file.filename, user_id,
-                client_request_id, project_root, transcribe_audio_file)
+                client_request_id, project_root, transcribe_audio_file, duration, course_name)
         except HTTPException:
             raise
         except ValueError as error:

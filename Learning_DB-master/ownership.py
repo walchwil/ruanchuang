@@ -9,6 +9,7 @@ from sqlalchemy.orm import with_loader_criteria
 
 
 def scope_session(db, owner):
+    db.info["user_id"] = owner
     import database as models
     direct = [m.class_ for m in models.Base.registry.mappers if hasattr(m.class_, "user_id")]
     criteria = [(model, model.user_id == owner) for model in direct]

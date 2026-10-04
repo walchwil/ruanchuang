@@ -17,6 +17,7 @@ import java.io.IOException
 import java.io.File
 import java.lang.reflect.Proxy
 import com.example.help_stu_agent.data.net.parseServerTimestamp
+import okhttp3.ResponseBody.Companion.toResponseBody
 
 /** Exercise the actual repository with an in-memory DAO/API, without Android or a live server. */
 class MeetingMinutesRepositoryTest {
@@ -102,6 +103,36 @@ class MeetingMinutesRepositoryTest {
         pointsJson = "[]", todosJson = "[]", minutesMarkdown = "# minutes-$id",
         audioFileName = "audio.m4a", audioFileSize = 10, audioLocalPath = null
     )
+
+    @Test fun transcriptionRecoveryReadsCurrentServerBodyAndRejectsWrongIdentity() = runBlocking {
+        val cache = temporaryFolder.newFolder()
+        val repository = MeetingMinutesRepository(dao, cache, api, { 7 })
+        val original = memo()
+        repository.save(original)
+        remote[original.id] = remote.getValue(original.id).copy(minutes_markdown = "later user edit")
+        assertEquals(original.minutesMarkdown, repository.getById(original.id)?.minutesMarkdown)
+        assertEquals("later user edit", repository.getById(original.id, forceRemote = true)?.minutesMarkdown)
+        remote[original.id] = remote.getValue(original.id).copy(id = "wrong-id", minutes_markdown = "wrong body")
+        assertNull(repository.getById(original.id, forceRemote = true))
+        remote.remove(original.id)
+        assertNull(repository.getById(original.id, forceRemote = true))
+    }
+
+    @Test fun validatedServerDeletionStopsLegacyUploadWithoutDiscardingUnrelatedInput() = runBlocking {
+        val cache = temporaryFolder.newFolder()
+        val cancelled = mutableListOf<String>()
+        val repository = MeetingMinutesRepository(dao, cache, api, { 7 }, cancelTranscription = { cancelled += it })
+        fun gone(owner: Int) = retrofit2.HttpException(retrofit2.Response.error<Unit>(410,
+            """{"detail":{"id":"memo-1","user_id":$owner,"deleted":true}}""".toResponseBody()))
+        uploadFailure = gone(8)
+        repository.save(memo())
+        assertNotNull(local["memo-1"])
+        assertTrue(cancelled.isEmpty())
+        uploadFailure = gone(7)
+        repository.migrateLegacyPayloads(7)
+        assertNull(local["memo-1"])
+        assertEquals(listOf("memo-1"), cancelled)
+    }
 
     @Test fun failedUploadSurvivesCacheDeletionAndRetriesOnSync() = runBlocking {
         val cache = temporaryFolder.newFolder()

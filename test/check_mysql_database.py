@@ -69,6 +69,31 @@ class MySQLCheck(unittest.TestCase):
         created = next(column for column in inspector.get_columns("knowledge_tree_questions") if column["name"] == "created_at")
         self.assertEqual(created["type"].fsp, 6)
 
+    def test_mysql_meeting_publication_preserves_edits_and_delete_wins_concurrent_replays(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import utils
+        foreign = {"Authorization": "Bearer " + utils.create_access_token({"sub": "mysql-2@test", "user_id": 2})}
+        memo_id = "mysql-meeting-" + str(time.time_ns())
+        payload = {"id": memo_id, "user_id": 1, "minutes_markdown": "generated", "topic": "课堂😀"}
+        first = self.client.post("/api/v1/meeting-memos/initial", headers=self.headers, json=payload)
+        self.assertEqual(first.status_code, 200, first.text)
+        edited = self.client.post("/api/v1/meeting-memos", headers=self.headers, json={**payload, "minutes_markdown": "later edit"})
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(self.client.post("/api/v1/meeting-memos/initial", headers=self.headers, json=payload).json(), edited.json())
+        self.assertEqual(self.client.get(f"/api/v1/meeting-memos/{memo_id}", headers=foreign).status_code, 404)
+        self.assertEqual(self.client.delete(f"/api/v1/meeting-memos/{memo_id}", headers=foreign).status_code, 200)
+        self.assertEqual(self.client.get(f"/api/v1/meeting-memos/{memo_id}", headers=self.headers).status_code, 200)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(self.client.post, "/api/v1/meeting-memos/initial", headers=self.headers, json=payload),
+                pool.submit(self.client.delete, f"/api/v1/meeting-memos/{memo_id}", headers=self.headers),
+                pool.submit(self.client.post, "/api/v1/meeting-memos", headers=self.headers, json=payload)]
+            self.assertTrue(all(future.result(10).status_code in {200, 410} for future in futures))
+        self.assertEqual(self.client.get(f"/api/v1/meeting-memos/{memo_id}", headers=self.headers).status_code, 404)
+        self.assertEqual(self.client.post("/api/v1/meeting-memos/initial", headers=self.headers, json=payload).status_code, 410)
+        unknown = {**payload, "id": memo_id + "-pending"}
+        self.assertEqual(self.client.delete(f"/api/v1/meeting-memos/{unknown['id']}", headers=self.headers).status_code, 200)
+        self.assertEqual(self.client.post("/api/v1/meeting-memos/initial", headers=self.headers, json=unknown).status_code, 410)
+
     def test_mysql_auth_isolation_long_metadata_and_idempotent_source_receipts(self):
         identity = "mysql-source-" + str(time.time_ns())
         body = {"user_id": 1, "client_request_id": identity, "file_name": "中文原件" * 600,

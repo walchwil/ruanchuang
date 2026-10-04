@@ -133,7 +133,7 @@ def attach_pdf_routes(app, directory, audit, audit_lock):
 
     def noop(*args, **kwargs): pass
 
-    namespace = dict(app=app, asyncio=asyncio, os=os, time=time, json=json, Optional=Optional,
+    namespace = dict(pending_meeting_transcriptions=lambda *args: [], app=app, asyncio=asyncio, os=os, time=time, json=json, Optional=Optional,
         BackgroundTasks=BackgroundTasks, UploadFile=UploadFile, File=File, Form=Form, Query=Query,
         HTTPException=HTTPException, Response=Response, JSONResponse=JSONResponse,
         JobCreateResp=JobCreateResp, JobStatusResp=JobStatusResp, DailyBriefMinimalResponse=DailyBriefMinimalResponse,

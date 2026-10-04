@@ -121,7 +121,7 @@ class PdfDerivativeCheck(unittest.TestCase):
 
     def routes(self, startup=False):
         app = FastAPI()
-        namespace = dict(app=app, Optional=Optional, List=List, BaseModel=BaseModel, asyncio=asyncio,
+        namespace = dict(pending_meeting_transcriptions=lambda *args: [], app=app, Optional=Optional, List=List, BaseModel=BaseModel, asyncio=asyncio,
             BackgroundTasks=BackgroundTasks, UploadFile=UploadFile, File=File, Form=Form, Query=Query,
             HTTPException=HTTPException, Response=Response, PDF_DERIVATIVES=self.store,
             PdfJobConflict=PdfJobConflict, process_pdf_to_handout=self.handout,
