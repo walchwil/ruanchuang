@@ -1,21 +1,40 @@
 """Activities endpoints behind the common authenticated gateway."""
 from fastapi import APIRouter
 from pathlib import Path
+import asyncio
 import os
 import uuid
 import shutil
-from fastapi import UploadFile, File, HTTPException
+from fastapi import UploadFile, File, Form, HTTPException
+from typing import Optional
 from skill.meeting_transcriber import transcribe_audio_file
 from skill.query_rewriter import semantic_rewrite
 from skill.config import UPLOAD_DIR
 from run.api.gateway_schemas import QueryRewriteRequest
+from run.services.meeting_transcriptions import transcribe_owned_audio
 
 router = APIRouter()
 project_root = str(Path(__file__).resolve().parents[2])
 
 @router.post("/meeting_transcribe")
-async def meeting_transcribe(file: UploadFile = File(...)):
+async def meeting_transcribe(file: UploadFile = File(...), user_id: Optional[int] = Form(None, ge=1),
+    client_request_id: Optional[str] = Form(None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")):
     """接收音频文件，转发到转录服务器，返回会议纪要"""
+    if client_request_id is not None:
+        if user_id is None: raise HTTPException(422, "Audio account is required")
+        try:
+            return await asyncio.to_thread(transcribe_owned_audio, file.file, file.filename, user_id,
+                client_request_id, project_root, transcribe_audio_file)
+        except HTTPException:
+            raise
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+        except Exception as error:
+            raise HTTPException(503, "Audio transcription unavailable; accepted input retained") from error
+    return await asyncio.to_thread(_transcribe_temporary, file)
+
+
+def _transcribe_temporary(file):
     # 临时保存上传的音频文件
     temp_audio_path = os.path.join(UPLOAD_DIR, f"temp_audio_{uuid.uuid4().hex}_{os.path.basename((file.filename or 'audio').replace(chr(92), '/'))}")
 

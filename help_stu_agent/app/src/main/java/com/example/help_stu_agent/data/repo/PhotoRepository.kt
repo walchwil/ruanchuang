@@ -33,7 +33,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.security.MessageDigest
+import com.example.help_stu_agent.data.storage.sha256
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
@@ -307,14 +307,7 @@ class PhotoRepository internal constructor(
         // ponytail: serialize this module's mutations; per-account locks if contention becomes measurable.
         private val storageMutex = Mutex()
         private val client = com.example.help_stu_agent.data.net.AuthenticatedHttp.builder().connectTimeout(30, TimeUnit.SECONDS).readTimeout(90, TimeUnit.SECONDS).build()
-        internal fun digest(file: File): String {
-            val hash = MessageDigest.getInstance("SHA-256")
-            file.inputStream().use { input ->
-                val buffer = ByteArray(64 * 1024)
-                while (true) { val size = input.read(buffer); if (size < 0) break; hash.update(buffer, 0, size) }
-            }
-            return hash.digest().joinToString("") { "%02x".format(it) }
-        }
+        internal fun digest(file: File): String = file.sha256()
         private fun imageUrl(id: String, owner: Int) = "${PdfRetrofitClient.BASE_URL}api/v1/photos/$id/image?user_id=$owner"
         private fun uploadForAnalysis(row: PhotoLogEntity, file: File): JsonObject {
             val body = MultipartBody.Builder().setType(MultipartBody.FORM)

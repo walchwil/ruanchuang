@@ -13,6 +13,7 @@ import com.example.help_stu_agent.data.local.UserManager
 import com.example.help_stu_agent.data.repo.MeetingMinutesRepository
 import com.example.help_stu_agent.data.repo.MeetingAudioStorage
 import com.example.help_stu_agent.data.repo.MeetingAudioTask
+import com.example.help_stu_agent.data.storage.sha256
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.firstOrNull
@@ -111,7 +112,7 @@ class MeetingTranscribeWorker(
                 )
             )
 
-            val responseBody = requestMeetingMinutes(audioPath, traceId)
+            val responseBody = requestMeetingMinutes(audioPath, traceId, memoId, ownerId)
 
             val status = extractField(responseBody, "status")
             val minutesMarkdown = extractField(responseBody, "minutes")
@@ -179,7 +180,9 @@ class MeetingTranscribeWorker(
 
     private suspend fun requestMeetingMinutes(
         audioPath: String,
-        traceId: String
+        traceId: String,
+        memoId: String,
+        ownerId: Int
     ): String = withContext(Dispatchers.IO) {
         setProgress(
             workDataOf(
@@ -194,8 +197,11 @@ class MeetingTranscribeWorker(
 
         val multipart = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
+            .addFormDataPart("user_id", ownerId.toString())
+            .addFormDataPart("client_request_id", memoId)
             .addFormDataPart("file", uploadPayload.fileName, uploadPayload.body)
             .build()
+        val expectedHash = File(audioPath).sha256()
 
         val client = com.example.help_stu_agent.data.net.AuthenticatedHttp.builder()
             .connectTimeout(30, TimeUnit.SECONDS)
@@ -229,7 +235,11 @@ class MeetingTranscribeWorker(
             if (!response.isSuccessful) {
                 throw IOException("Transcription HTTP $responseCode")
             }
-
+            val receipt = JSONObject(responseBody)
+            if (receipt.opt("user_id") != ownerId || receipt.optString("id") != memoId ||
+                receipt.optString("audio_sha256") != expectedHash) {
+                throw IOException("Transcription acknowledgement differs; original retained")
+            }
             responseBody
         }
     }
