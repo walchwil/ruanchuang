@@ -652,3 +652,58 @@ client Room/SQL persistence needs a separate recovery path. Server originals and
 accepted results remain available for that work. Historical accounts, remote
 multi-host storage, complete navigation/workflows, true device change, whole-app
 capacity, semantic recall and TTFT remain open; the full goal stays active.
+
+
+### Meeting publication without a surviving phone (2026-10-04)
+
+The preceding gateway-only recovery gap is now closed. Accepted audio/result
+records publish through POST /meeting-memos/initial before acknowledgement.
+The shared gateway recovery loop also completes accepted inputs and publishes
+committed results while Android is absent. Two recovery calls are shared with
+PDF/Elite; rotating kinds and meeting inputs prevent a failing head from starving
+later jobs. Committed ASR results are reused. Acceptance metadata retains original
+upload name, duration, course and UTC time; old explicitly owned, validated records
+remain recoverable without inferring historical account ownership.
+
+Initial publication returns an existing current memo without replacing edits.
+The new meeting_memo_tombstones table retains owner/ID deletion intent, including
+when the memo has not yet been generated. Both initial publication and legacy
+upsert reject tombstoned IDs with an owner-scoped 410 receipt. Owner transaction
+write locks plus current locking reads serialize publication/edit/delete on
+SQLite and MySQL. File SQLite uses separate pooled connections; only in-memory
+SQLite shares StaticPool. create_all adds the new table on startup. Upgrade
+Learning API, then gateway, then APK; production upgrade has not been executed.
+
+Android verifies owner, stable ID and audio hash, then fetches the current SQL
+body rather than uploading the original ASR snapshot over a later edit. A
+validated deletion receipt terminates obsolete input/legacy upload retries.
+Original Markdown grammar and page interactions remain; Room stays version 16.
+Server audio originals remain retained.
+
+64 backend checks passed: meeting 13, authorization 12, storage API 17, PDF jobs
+8, PDF history 6 and PDF derivatives 8. All 12 isolated real MySQL checks passed,
+including concurrent meeting publication/edit/delete and deletion before creation.
+Six shared golden cases run against both Python and original Kotlin parsing;
+native detail recovery also compares SQL fields with Kotlin parsing. All 123 JVM
+checks actually executed with zero failures/errors/skips; both APKs compiled.
+
+The real Android 35 meeting runner passed twice, six instrumentation phases per
+run. With -MeetingEarlyReinstall, SQL publication was unavailable and no Room/SQL
+memo existed; both packages were uninstalled before gateway restart. The server
+then published SQL while the phone was absent, and fresh same-account login
+restored actual history/detail UI without another ASR call. A second actual
+uninstall/reinstall restored it again. The regular runner restarted the gateway
+with Android stopped, edited the memo through the real API, resumed the old audio
+worker, and verified the later edit survived. Two uploads caused one ASR call;
+private input/tasks were released and Room contained synced summaries. Both runs
+used actual recorder pause/resume/finalization and device reboot, SQL/JWT,
+WorkManager, HTTP, Room, DataStore and Compose; only external ASR was substituted.
+
+Default APK SHA-256:
+217709B1401C7E1B5BC2BD1E3707CCE29D83BC6378F66BC9DC0BBDE57E8ED2FB.
+Default endpoints/probes were restored; test ports, owned MySQL and emulator were
+closed. All runtime/log/storage stayed on D. No downloads, real cloud calls,
+pushes or deployment occurred. Historical account provenance, production upgrade,
+remote shared/object storage, external picker and unfinalized-recording recovery,
+true device change, whole-app capacity and classroom recall/TTFT remain open;
+the full goal stays active.

@@ -107,7 +107,7 @@ async def lose_first_committed_answer(request: Request, call_next):
         if lose:
             async for _ in response.body_iterator: pass
             return JSONResponse({"detail": "Disposable fixture lost a committed photo receipt"}, status_code=503)
-    if workflow == "meeting" and request.url.path == "/meeting_transcribe" and response.status_code == 200:
+    if workflow == "meeting" and request.url.path == "/meeting_transcribe" and response.status_code in {200, 503}:
         with audit_lock:
             audit["meeting_requests"] += 1
             lose = audit["lost_meeting_receipts"] == 0

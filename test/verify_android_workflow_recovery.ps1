@@ -1,4 +1,4 @@
-param([string]$Serial = 'emulator-5554', [ValidateSet('question','pdf','photo','recommendation','meeting')][string]$Workflow = 'question')
+param([string]$Serial = 'emulator-5554', [ValidateSet('question','pdf','photo','recommendation','meeting')][string]$Workflow = 'question', [switch]$MeetingEarlyReinstall)
 $ErrorActionPreference = 'Stop'
 $workspace = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if ((Split-Path -Qualifier $workspace) -ne 'D:' -or $Serial -notmatch '^emulator-\d+$') { throw 'Use a disposable emulator and D: storage' }
@@ -177,13 +177,33 @@ try {
         & $adb -s $Serial shell am force-stop com.example.help_stu_agent
         if ($LASTEXITCODE -ne 0) { throw 'Cannot stop the isolated meeting app process' }
         Stop-Helper $gatewayHelper
-        $gatewayHelper = Start-Helper $gatewayFixture $true
         $fixtureHeaders = @{ 'X-Internal-Token' = 'native-acceptance-only-service-key' }
         $history = Invoke-RestMethod 'http://127.0.0.1:18000/api/v1/meeting-memos?user_id=1' -Headers $fixtureHeaders -TimeoutSec 2
+        if (@($history).Count -ne 0) { throw 'Expected the accepted gateway result before SQL publication' }
+        if ($MeetingEarlyReinstall) { Remove-Installation }
+        $gatewayHelper = Start-Helper $gatewayFixture $true
+        $recovered = $false
+        for ($attempt = 0; $attempt -lt 40; $attempt++) {
+            $history = Invoke-RestMethod 'http://127.0.0.1:18000/api/v1/meeting-memos?user_id=1' -Headers $fixtureHeaders -TimeoutSec 2
+            if (@($history).Count -eq 1) { $recovered = $true; break }
+            Start-Sleep -Milliseconds 250
+        }
         $recoveryAudit = Invoke-RestMethod 'http://127.0.0.1:18001/native/audit' -Headers $fixtureHeaders -TimeoutSec 2
-        if (@($history).Count -ne 0 -or @($recoveryAudit.meeting_calls).Count -ne 1 -or $recoveryAudit.meeting_starts -ne 2) { throw 'Meeting fixture did not retain the committed ASR result across restart' }
+        if (-not $recovered -or @($recoveryAudit.meeting_calls).Count -ne 1 -or $recoveryAudit.meeting_starts -ne 2) { throw 'Meeting gateway did not publish the committed result while the phone was absent/stopped' }
+        Write-Output 'Gateway restart published the accepted meeting result into SQL without Android or a repeated ASR call'
+        if ($MeetingEarlyReinstall) { Install-Artifacts }
+        else {
+            # A real edit made before the old audio task retries must survive its original ASR snapshot.
+            $memo = Invoke-RestMethod ("http://127.0.0.1:18000/api/v1/meeting-memos/" + $history[0].id + '?user_id=1') -Headers $fixtureHeaders -TimeoutSec 2
+            $memo.minutes_markdown += "`n- Native later edit"
+            $memo.raw_text = $memo.minutes_markdown
+            $todos = @(ConvertFrom-Json $memo.todos_json) + 'Native later edit'
+            $memo.todos_json = ConvertTo-Json -InputObject $todos -Compress
+            $edited = Invoke-RestMethod 'http://127.0.0.1:18000/api/v1/meeting-memos' -Method Post -Headers $fixtureHeaders -ContentType 'application/json' -Body ($memo | ConvertTo-Json -Depth 20) -TimeoutSec 2
+            if ($edited.minutes_markdown -ne $memo.minutes_markdown) { throw 'Cannot establish the later meeting edit before Android resumes' }
+        }
         Set-Network $true
-        Invoke-Phase 'online'
+        if ($MeetingEarlyReinstall) { Invoke-Phase 'early_restore' } else { Invoke-Phase 'online' }
     } else {
         Invoke-Phase 'interrupted'
         Set-Network $false

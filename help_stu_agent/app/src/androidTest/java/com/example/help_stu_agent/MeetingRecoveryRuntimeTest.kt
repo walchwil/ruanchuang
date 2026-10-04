@@ -102,6 +102,12 @@ class MeetingRecoveryRuntimeTest {
         assertEquals(id, summary.id)
         assertEquals(1, summary.user_id)
         val minutes = api.getMeetingMemo(id, 1)
+        val parsed = parseMeetingMinutesMarkdown(minutes.minutes_markdown!!)
+        assertEquals(parsed.topic, minutes.topic)
+        assertEquals(parsed.summary, minutes.summary)
+        assertEquals(parsed.rawText, minutes.raw_text)
+        assertEquals(parsed.points, com.google.gson.JsonParser().parse(minutes.points_json).asJsonArray.map { it.asString })
+        assertEquals(parsed.todos, com.google.gson.JsonParser().parse(minutes.todos_json).asJsonArray.map { it.asString })
         assertTrue(minutes.minutes_markdown!!.contains("Native supporting detail"))
         assertEquals("Native classroom meeting", minutes.topic)
         assertTrue(minutes.points_json!!.contains("Native saved concept"))
@@ -183,9 +189,10 @@ class MeetingRecoveryRuntimeTest {
                 assertEquals(2, audit().get("meeting_starts").asInt)
                 assertTrue(dao.getById(memoId())!!.serverSynced)
                 assertTrue(dao.getById(memoId())!!.minutesMarkdown.isEmpty())
+                assertTrue(repository.getById(memoId(), forceRemote = true)!!.minutesMarkdown.contains("Native later edit"))
                 verifyRemote(memoId())
             }
-            "restore" -> {
+            "early_restore", "restore" -> {
                 assertNull(session.userIdFlow.first()); assertNull(session.tokenFlow.first())
                 assertFalse(marker.exists()); assertTrue(dao.getAll().isEmpty())
                 assertTrue(meetingAudioStorage(context).tasks().isEmpty())
@@ -193,6 +200,10 @@ class MeetingRecoveryRuntimeTest {
                 val id = api.getMeetingMemos(1).single().id
                 verifyRemote(id)
                 assertEquals(1, audit().getAsJsonArray("meeting_calls").size())
+                if (phase == "early_restore") {
+                    assertEquals(1, audit().get("meeting_requests").asInt)
+                    assertEquals(2, audit().get("meeting_starts").asInt)
+                }
             }
             else -> fail("Unknown meeting phase $phase")
         }
