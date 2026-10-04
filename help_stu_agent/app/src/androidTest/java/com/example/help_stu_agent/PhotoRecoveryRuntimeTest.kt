@@ -35,6 +35,7 @@ import org.junit.runner.RunWith
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import java.io.File
+import java.io.IOException
 import java.time.Instant
 import java.time.YearMonth
 import java.time.ZoneOffset
@@ -197,7 +198,9 @@ class PhotoRecoveryRuntimeTest {
             }
             "interrupted" -> {
                 waitUntil("committed photo receipt lost and real worker retry") {
-                    audit().get("lost_photo_receipts").asInt == 1 && work().state == WorkInfo.State.ENQUEUED && work().runAttemptCount >= 1
+                    // Android may still be restoring connectivity after a real reboot. Invalid HTTP/data still fails.
+                    val receipt = try { audit() } catch (_: IOException) { return@waitUntil false }
+                    receipt.get("lost_photo_receipts").asInt == 1 && work().state == WorkInfo.State.ENQUEUED && work().runAttemptCount >= 1
                 }
                 checkInput()
                 assertFalse(dao.getByStableId(id)!!.analysisComplete)

@@ -34,6 +34,7 @@ import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import com.example.help_stu_agent.data.storage.sha256
+import com.example.help_stu_agent.data.storage.ImportUriPermissions
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
@@ -48,8 +49,8 @@ class PhotoRepository internal constructor(
     private val openInput: (String) -> InputStream?,
     private val generate: suspend (PhotoLogEntity, File) -> JsonObject,
     private val enqueue: (Int) -> Unit = {},
-    private val retainInput: (String) -> Unit = {},
-    private val releaseInput: (String) -> Unit = {},
+    private val releaseInput: suspend (String) -> Unit = {},
+    private val publishInputs: suspend (List<PhotoLogEntity>) -> Unit = { dao.insertAll(it); Unit },
     private val cacheDir: File = File(pendingDir.parentFile, "photo_completed"),
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val currentUserId: suspend () -> Int?
@@ -60,8 +61,10 @@ class PhotoRepository internal constructor(
         PdfRetrofitClient.api, openInput = { context.applicationContext.contentResolver.openInputStream(Uri.parse(it)) },
         generate = { row, file -> uploadForAnalysis(row, file) },
         enqueue = { LearningHistorySyncWorker.enqueue(context.applicationContext, it) },
-        retainInput = { kotlin.runCatching { context.applicationContext.contentResolver.takePersistableUriPermission(Uri.parse(it), android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }; Unit },
-        releaseInput = { kotlin.runCatching { context.applicationContext.contentResolver.releasePersistableUriPermission(Uri.parse(it), android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }; Unit },
+        releaseInput = { ImportUriPermissions.releaseUnused(context.applicationContext, listOf(it)) },
+        publishInputs = { rows -> ImportUriPermissions.reserve(context.applicationContext, rows.mapNotNull { it.sourceUri }) {
+            AppDatabase.getInstance(context).photoLogDao().insertAll(rows); Unit
+        } },
         cacheDir = File(context.applicationContext.cacheDir, "photo_completed"),
         currentUserId = { UserManager(context.applicationContext).userIdFlow.first() }
     )
@@ -81,13 +84,12 @@ class PhotoRepository internal constructor(
                 if (existing != null) {
                     require(existing.userId == owner && existing.sourceUri == input.uri && existing.fileName == input.name)
                 } else {
-                    retainInput(input.uri)
                     additions.add(PhotoLogEntity(userId = owner, fileName = input.name, localUri = pendingFile(input.id).toURI().toString(),
                         createdAt = input.createdAt, stableId = input.id, analysisComplete = false, needsAnalysis = true, sourceUri = input.uri))
                 }
             }
             // Room inserts the whole list in one transaction before any copy or HTTP.
-            if (additions.isNotEmpty()) dao.insertAll(additions)
+            if (additions.isNotEmpty()) publishInputs(additions)
             enqueue(owner)
             inputs.forEach { input ->
                 try { ensureInput(requireNotNull(dao.getByStableId(input.id))) } catch (_: Exception) { }
@@ -153,7 +155,7 @@ class PhotoRepository internal constructor(
         val digest = digest(file)
         if (row.sha256 != null && (row.sha256 != digest || row.byteSize != file.length())) throw IOException("Photo input changed")
         if (row.sha256 == null) row = persist(row.copy(sha256 = digest, byteSize = file.length(), localUri = file.toURI().toString()))
-        row.sourceUri?.let(releaseInput)
+        row.sourceUri?.let { releaseInput(it) }
         return row to file
     }
 

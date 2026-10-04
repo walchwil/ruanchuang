@@ -133,6 +133,27 @@ internal class PdfTaskStorage(private val directory: File) {
             ?.mapNotNull { runCatching { read(it) }.getOrNull() }.orEmpty()
     }
 
+    /** Cleanup must not interpret skipped damaged evidence as proof that no consumer needs its source. */
+    fun requiredSourceUris(candidates: Set<String>? = null): Set<String> = synchronized(lock) {
+        tasks() // Recover interrupted manifests/checkpoints first.
+        val files = if (directory.exists()) directory.listFiles() ?: throw IOException("PDF inventory unavailable") else emptyArray()
+        if (files.any { ".damaged" in it.name }) throw IOException("Damaged PDF evidence retained")
+        files.filter { it.name.endsWith(".pdf") || it.name.endsWith(".pdf.pending") }.forEach {
+            requireNotNull(read(it.name.removeSuffix(".pending").removeSuffix(".pdf"))) { "Unattributed PDF input retained" }
+        }
+        files.filter { it.name.startsWith("batch-") && (it.name.endsWith(".json") || it.name.endsWith(".json.pending")) }
+            .forEach { requireNotNull(readBatch(File(directory, it.name.removeSuffix(".pending")))) }
+        files.filter { it.name.endsWith(".task") || it.name.endsWith(".task.pending") }
+            .map { it.name.removeSuffix(".pending").removeSuffix(".task") }.distinct()
+            .map { requireNotNull(read(it)) }.filter { candidates == null || it.sourceUri in candidates }.filter { task ->
+                task.state !in setOf("completed", "cancelled") && !runCatching {
+                    val file = inputFile(task.requestId)
+                    task.sha256 != null && file.isFile && file.length() == task.byteSize && hash(file) == task.sha256
+                }.getOrDefault(false)
+            }
+            .map { it.sourceUri }.toSet()
+    }
+
     fun update(id: String, owner: Int, change: (PdfTask) -> PdfTask): PdfTask = synchronized(lock) {
         val original = requireTask(id, owner)
         if (original.state in setOf("completed", "cancelled")) throw IOException("PDF task is already terminal")

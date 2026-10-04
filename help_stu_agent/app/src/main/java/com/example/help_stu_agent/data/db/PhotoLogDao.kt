@@ -23,6 +23,10 @@ interface PhotoLogDao {
     @Query("SELECT * FROM photo_logs WHERE userId = :userId AND serverSynced = 0 ORDER BY createdAt, id")
     suspend fun getPending(userId: Int): List<PhotoLogEntity>
 
+    // Permission references span all accounts, including legacy imports.
+    @Query("SELECT * FROM photo_logs WHERE serverSynced = 0")
+    suspend fun getUnsyncedInputs(): List<PhotoLogEntity>
+
     @Query("SELECT * FROM photo_logs WHERE userId = :userId ORDER BY createdAt DESC, stableId DESC, id DESC LIMIT :limit")
     suspend fun getRecent(userId: Int, limit: Int = 200): List<PhotoLogEntity>
 

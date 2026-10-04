@@ -10,6 +10,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.help_stu_agent.data.db.AppDatabase
+import com.example.help_stu_agent.data.storage.ImportUriPermissions
 import com.example.help_stu_agent.ui.treeStructure.KnowledgeQuestionStorage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +21,7 @@ import java.util.concurrent.TimeUnit
 class RoomMaintenanceWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         try {
+            ImportUriPermissions.releaseUnused(applicationContext)
             KnowledgeQuestionStorage(applicationContext).prune()
             val db = AppDatabase.getInstance(applicationContext).openHelper.writableDatabase
             if (db.inTransaction()) return@withContext Result.success()

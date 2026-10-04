@@ -18,6 +18,38 @@ import org.junit.rules.TemporaryFolder
 class PdfTaskStorageTest {
     @get:Rule val folder = TemporaryFolder()
     private fun task(id: String = "original-work") = PdfTask(id, 7, "content://original/pdf", "课堂😀.pdf", "2026-10-03")
+
+    @Test fun sourcePermissionReferencesSurviveSharedInputsRestartAndFailedCopies() {
+        val directory = folder.newFolder("permission-references")
+        val storage = PdfTaskStorage(directory)
+        val shared = task("one")
+        storage.reserve(listOf(shared, shared.copy(requestId = "two", userId = 8)))
+        storage.ensureInput("one", 7) { "original".byteInputStream() }
+        assertEquals(setOf(shared.sourceUri), PdfTaskStorage(directory).requiredSourceUris())
+        assertThrows(IOException::class.java) { storage.ensureInput("two", 8) { throw IOException("provider unavailable") } }
+        assertEquals(setOf(shared.sourceUri), storage.requiredSourceUris())
+        storage.ensureInput("two", 8) { "original".byteInputStream() }
+        assertTrue(storage.requiredSourceUris().isEmpty())
+        File(directory, "two.pdf").writeText("different")
+        assertEquals(setOf(shared.sourceUri), storage.requiredSourceUris())
+        storage.forgetTerminal(storage.cancel("two", 8))
+        assertTrue(storage.requiredSourceUris().isEmpty())
+        File(directory, "one.pdf").delete()
+        assertEquals(setOf(shared.sourceUri), storage.requiredSourceUris())
+    }
+
+    @Test fun unreadableManifestsOrTasksCannotAuthorizeGrantRelease() {
+        val directory = folder.newFolder("permission-damage")
+        val storage = PdfTaskStorage(directory)
+        storage.reserve(listOf(task()))
+        storage.ensureInput("original-work", 7) { "original".byteInputStream() }
+        val manifest = File(directory, "batch-7-corrupt.json")
+        manifest.writeText("{")
+        assertThrows(Exception::class.java) { storage.requiredSourceUris() }
+        manifest.delete()
+        File(directory, "unknown.task.pending").writeText("{")
+        assertThrows(Exception::class.java) { storage.requiredSourceUris() }
+    }
     private class Backend(private val original: ByteArray) {
         val calls = linkedMapOf<String, Int>()
         var owner: Int? = 7

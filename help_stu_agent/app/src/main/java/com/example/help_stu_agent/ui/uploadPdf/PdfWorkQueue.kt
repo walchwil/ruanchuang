@@ -1,6 +1,7 @@
 package com.example.help_stu_agent.ui.uploadPdf
 
 import android.content.Context
+import com.example.help_stu_agent.data.storage.ImportUriPermissions
 import androidx.work.ExistingWorkPolicy
 import androidx.work.Constraints
 import androidx.work.NetworkType
@@ -52,11 +53,14 @@ object PdfWorkQueue {
             recoverLocked(context, userId) // Retire prior completed receipts even during a long-lived app session.
             val storage = PdfTaskStorage(context)
             val date = LocalDate.now().toString()
-            val tasks = storage.reserveBatch(submissionId, userId, items, date)
+            val tasks = ImportUriPermissions.reserve(context, items.map { it.first }) {
+                storage.reserveBatch(submissionId, userId, items, date)
+            }
             tasks.forEach { task ->
                 try { storage.ensureInput(task.requestId, userId) { context.contentResolver.openInputStream(android.net.Uri.parse(it)) } }
                 catch (error: Exception) { android.util.Log.w("PdfWorkQueue", "PDF intent retained; copy will retry", error) }
             }
+            ImportUriPermissions.releaseUnused(context, tasks.map { it.sourceUri })
             enqueue(context, tasks.map { request(it) })
             tasks.map { UUID.fromString(it.requestId) } // Accepted task IDs remain stable across scheduler retries.
         } }
@@ -66,11 +70,13 @@ object PdfWorkQueue {
         recoverLocked(context, userId)
     } }
 
-    private fun recoverLocked(context: Context, userId: Int) {
+    private suspend fun recoverLocked(context: Context, userId: Int) {
         val storage = PdfTaskStorage(context)
         val manager = WorkManager.getInstance(context)
         val additions = mutableListOf<OneTimeWorkRequest>()
-        storage.tasks().filter { it.userId == userId }.forEach { task ->
+        val tasks = storage.tasks().filter { it.userId == userId }
+        ImportUriPermissions.releaseUnused(context, tasks.map { it.sourceUri })
+        tasks.forEach { task ->
             try {
                 val originalWorkId = runCatching { UUID.fromString(task.requestId) }.getOrNull()
                 val originalWork = originalWorkId?.let { manager.getWorkInfoById(it).get() }
@@ -95,6 +101,7 @@ object PdfWorkQueue {
             } catch (error: Exception) { android.util.Log.w("PdfWorkQueue", "PDF recovery deferred; original retained", error) }
         }
         if (additions.isNotEmpty()) enqueue(context, additions)
+        ImportUriPermissions.releaseUnused(context)
     }
 
     /** Clear All retains generated history, cancels this account's queue and releases only its copied pending inputs. */
@@ -112,6 +119,7 @@ object PdfWorkQueue {
             catch (error: Exception) { android.util.Log.w("PdfWorkQueue", "PDF cancelled input cleanup deferred", error) }
         }
         manager.pruneWork().result.get()
+        ImportUriPermissions.releaseUnused(context, tasks.map { it.sourceUri })
     } }
 
     private fun enqueue(context: Context, requests: List<OneTimeWorkRequest>) {

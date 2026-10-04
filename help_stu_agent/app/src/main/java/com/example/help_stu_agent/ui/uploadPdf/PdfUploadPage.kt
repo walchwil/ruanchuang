@@ -1,6 +1,5 @@
 package com.example.help_stu_agent.ui.uploadPdf
 
-import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -76,7 +75,6 @@ fun PdfUploadPage(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNullOrEmpty()) return@rememberLauncherForActivityResult
-        uris.forEach { uri -> runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } }
         val rawNames = uris.map { uri -> queryDisplayName(context, uri) ?: "PDF Document" }
         selectedFiles = uris.mapIndexed { idx, uri -> uri.toString() to dedupFileNames(rawNames)[idx] }
         submissionId = java.util.UUID.randomUUID().toString()

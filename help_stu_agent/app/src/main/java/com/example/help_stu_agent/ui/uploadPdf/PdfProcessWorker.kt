@@ -1,13 +1,13 @@
 package com.example.help_stu_agent.ui.uploadPdf
 
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import androidx.core.net.toUri
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.help_stu_agent.data.local.UserManager
+import com.example.help_stu_agent.data.storage.ImportUriPermissions
 import com.example.help_stu_agent.data.net.PdfRetrofitClient
 import com.example.help_stu_agent.data.net.SourceDocumentCreateRequest
 import com.example.help_stu_agent.data.net.SourceDocumentUpdateRequest
@@ -37,7 +37,8 @@ internal data class PdfTaskActions(
     val generateBrief: suspend (PdfTask, String) -> String,
     val saveElite: suspend (PdfTask, String) -> Unit,
     val saveCard: suspend (PdfTask, String) -> String,
-    val finishSource: suspend (PdfTask) -> Unit
+    val finishSource: suspend (PdfTask) -> Unit,
+    val inputReady: suspend (PdfTask) -> Unit = {}
 )
 
 /** Every completed step is committed before the next external call. */
@@ -48,10 +49,11 @@ internal suspend fun resumePdfTask(storage: PdfTaskStorage, requestId: String, o
         if (storage.requireTask(requestId, owner).state == "cancelled") throw CancellationException("PDF task cancelled")
     }
     checkAccount()
-    if (task.state == "completed") { storage.releaseTerminalInput(task); return task }
+    if (task.state == "completed") { storage.releaseTerminalInput(task); actions.inputReady(task); return task }
     val prepared = storage.ensureInput(requestId, owner, actions.openSource)
     task = prepared.first
     val input = prepared.second
+    actions.inputReady(task)
     if (task.sourceDocId == null) {
         checkAccount()
         val sourceId = actions.createSource(task)
@@ -121,15 +123,17 @@ class PdfProcessWorker(appContext: Context, params: WorkerParameters) : Coroutin
         try {
             if (!inputData.getBoolean(KEY_DURABLE_TASK, false)) {
                 // Older owned WorkManager requests can be migrated using their recorded original account.
-                runCatching { applicationContext.contentResolver.takePersistableUriPermission(uriStr.toUri(), Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-                val existing = storage.read(requestId)
-                if (existing == null) storage.reserve(listOf(PdfTask(requestId, owner, uriStr, displayName, LocalDate.now().toString())))
-                else require(existing.userId == owner && existing.sourceUri == uriStr && existing.displayName == displayName)
+                ImportUriPermissions.reserve(applicationContext, listOf(uriStr)) {
+                    val existing = storage.read(requestId)
+                    if (existing == null) storage.reserve(listOf(PdfTask(requestId, owner, uriStr, displayName, LocalDate.now().toString())))
+                    else require(existing.userId == owner && existing.sourceUri == uriStr && existing.displayName == displayName)
+                }
             }
             val treeRepo = KnowledgeTreeRepository(applicationContext)
             val cardRepo = KnowledgeCardRepository(applicationContext)
             val result = resumePdfTask(storage, requestId, owner, PdfTaskActions(
                 currentUser = { userManager.userIdFlow.first() },
+                inputReady = { ImportUriPermissions.releaseUnused(applicationContext, listOf(it.sourceUri)) },
                 openSource = { applicationContext.contentResolver.openInputStream(it.toUri()) },
                 createSource = { task ->
                     push("Init", 0.05f, "正在同步文档信息至云端...")
