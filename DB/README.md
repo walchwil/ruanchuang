@@ -482,3 +482,52 @@ changed. Recommendations still read server brief files; SQL-only recommendation
 recovery and real browsing-log inputs remain separate work. Full goal acceptance
 still requires historical accounts, deployment, remote storage, full workflows,
 capacity, semantic recall and TTFT.
+
+### SQL-backed recommendation recovery (2026-10-04)
+
+`/api/v1/daily-briefs/learning-inputs` retains its date-filtered default body
+response. Omitting `target_date` enumerates all owned DailyBrief rows; requesting
+`include_body=false` returns archive/receipt/card identities with `brief=null`.
+Ascending `after_id` pagination is capped at 100. Metadata queries load neither
+the brief's long text nor linked card JSON. The shared `owned_brief_pages` reader
+validates account, protocol, cursor, archive date and receipt/card identity.
+SparkyLink's classroom-input generation reuses that reader.
+
+Recommendations combine explicitly owned local files and SQL metadata. Only
+`daily_brief_id` and `_pdf_request_id` prove duplicate identity; equal text,
+names, titles and dates cannot merge or assign ownership. A surviving matched
+file keeps its original mtime ranking heuristic, while its selected body comes
+from SQL and the proven linked card's current contents. SQL-only rows use archive
+time as the heuristic fallback; missing timestamps remain unseen. This is still
+the original algorithm, not real browsing history. Blocking reads run outside
+the event loop. Missing/conflicting receipts, linked cards, changed selections
+or unavailable APIs produce retryable 503 rather than stale or empty success.
+Explicit `LEARNING_DB_DISABLE=1` retains file-only operation.
+
+Upgrade the Learning API **before** the gateway: the old API rejects all-date
+enumeration, and the gateway intentionally returns 503 until the new protocol
+is available. No schema change or business-data migration is required. SQL
+`prompt_question` is split into lines; previously lost question-array boundaries
+cannot be reconstructed from plain text. A linked card preserves its exact array.
+SQL SparkyLink snapshots are a separate source family and are not yet included
+as SQL-only recommendation candidates; their existing owned local files remain
+eligible. Enumeration still scales with record count; no production TTFT or
+recommendation-quality claim follows from metadata projection.
+
+This stage passed 33 backend checks (SQL recommendation 6, file recommendation 3,
+classroom inputs 7, authorization 12, photos 5), plus all 10 isolated real MySQL
+checks. A 205-row SQL fixture used three metadata pages without reading long
+brief/card bodies and loaded only the selected brief afterwards. MySQL also
+verified the new projection and all-date selected-body reads.
+
+The actual Android recommendation runner passed login/online/restore: it deleted
+both gateway presentation files, displayed SQL-only current card contents, then
+uninstalled/reinstalled the APK and recovered the same-account recommendation.
+Account switching, delayed responses, logout, shaped 503 and malformed JSON
+checks remain. Both APKs compiled; the unchanged 120 JVM results were reused
+(`UP-TO-DATE`), not freshly executed this stage. Default endpoints and APK hash
+remain as above; all three network probes are null, ports 18000/18001/13306 are
+closed and owned emulator/MySQL runtimes stopped. All test storage remained on D.
+No cloud calls, downloads, pushes or production deployment occurred. Historical
+account provenance, remote multi-host acceptance, complete workflows, whole-app
+capacity, semantic recall and TTFT remain open; the full goal stays active.

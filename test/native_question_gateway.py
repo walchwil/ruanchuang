@@ -25,6 +25,7 @@ os.environ.update(KNOWLEDGE_QUESTION_DIR=str(directory / "questions"), KNOWLEDGE
     LEARNING_DB_API_BASE_URL="http://127.0.0.1:18000/api/v1",
     JWT_SECRET_KEY="native-acceptance-only-jwt-signing-key-no-business-accounts",
     LEARNING_DB_INTERNAL_TOKEN="native-acceptance-only-service-key")
+if workflow == "recommendation": os.environ["LEARNING_DB_DISABLE"] = "0"
 sys.path[:0] = [str(ROOT), str(ROOT / "knowledge_tree"), str(ROOT / "test")]
 
 from fastapi import FastAPI, Request

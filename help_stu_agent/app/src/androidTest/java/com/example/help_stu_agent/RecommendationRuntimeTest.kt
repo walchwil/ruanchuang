@@ -77,7 +77,10 @@ class RecommendationRuntimeTest {
         when (phase) {
             "login" -> { assertNull(session.userIdFlow.first()); login(1) }
             "online", "restore" -> {
-                if (phase == "restore") { assertNull(session.userIdFlow.first()); assertNull(session.tokenFlow.first()); login(1) }
+                if (phase == "restore") {
+                    assertNull(session.userIdFlow.first()); assertNull(session.tokenFlow.first()); login(1)
+                    assertTrue(audit().get("recommendation_files_removed").asBoolean)
+                }
                 assertEquals("Native concept 1", fetchRecommendation(1)!!.key_concepts)
                 ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                     scenario.onActivity { it.setContent { HelpStuAgentTheme { PastContentPage(onBack = {}) } } }
@@ -113,6 +116,8 @@ class RecommendationRuntimeTest {
                         control(1, "normal")
                         // Restoring the server alone does not reload the existing error page.
                         show(2)
+                        control(1, "remove_files")
+                        assertTrue(audit().get("recommendation_files_removed").asBoolean)
                     }
                     show(1)
                     session.clearUserSession()

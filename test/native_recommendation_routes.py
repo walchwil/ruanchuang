@@ -5,6 +5,7 @@ from fastapi import HTTPException, Query
 from fastapi.responses import JSONResponse, Response
 from check_recommendations import attach_recommendations
 from run.services.elite_ideas_persistence import _atomic_write_json
+from run.services.learning_db import api_base_url, requests_session_for_url
 
 
 def attach_recommendation_routes(app, directory, audit, audit_lock):
@@ -12,19 +13,38 @@ def attach_recommendation_routes(app, directory, audit, audit_lock):
     briefs = data / "data/daily_briefs"
     briefs.mkdir(parents=True)
     for owner in (1, 2):
-        (briefs / f"brief_native_user{owner}.json").write_text(json.dumps({"user_id": owner,
+        payload = {"user_id": owner,
             "posterior_insight": f"Native private recommendation {owner}", "key_concepts": f"Native concept {owner}",
-            "prompt_questions": [f"Native question {owner}"]}), encoding="utf-8")
+            "prompt_questions": [f"Native question {owner}"], "created_at": "2026-10-01T00:00:00Z"}
+        identity = f"native-recommendation-{owner}"
+        base = api_base_url()
+        with requests_session_for_url(base) as session:
+            response = session.post(base + "/daily-briefs", json={"user_id": owner, "client_request_id": identity,
+                "key_concepts": "Original classroom body before reflection", "created_at": payload["created_at"]}, timeout=10)
+            response.raise_for_status()
+            row_id = response.json()["id"]
+            response = session.post(base + "/knowledge-cards", json={"id": identity + "_card", "user_id": owner,
+                "created_at": payload["created_at"], "raw_json": payload}, timeout=10)
+            response.raise_for_status()
+        (briefs / f"brief_native_user{owner}.json").write_text(json.dumps({**payload, "daily_brief_id": row_id,
+            "_pdf_request_id": identity}), encoding="utf-8")
     attach_recommendations(app, data)
     modes = {1: "normal", 2: "normal"}
     gates = {owner: asyncio.Event() for owner in modes}
     for gate in gates.values(): gate.set()
     with audit_lock:
-        audit.update(recommendation_holds=[], recommendation_releases=[])
+        audit.update(recommendation_holds=[], recommendation_releases=[], recommendation_files_removed=False)
         _atomic_write_json(str(directory / "audit.json"), audit)
 
     @app.post("/native/recommendation-control")
     async def control(user_id: int = Query(...), mode: str = Query(...)):
+        if mode == "remove_files" and user_id in modes:
+            for owner in modes:
+                (briefs / f"brief_native_user{owner}.json").unlink()
+            with audit_lock:
+                audit["recommendation_files_removed"] = True
+                _atomic_write_json(str(directory / "audit.json"), audit)
+            return {"mode": mode}
         if user_id not in modes or mode not in {"normal", "hold", "error", "malformed"}:
             raise HTTPException(422, "Unknown disposable recommendation fault")
         modes[user_id] = mode
