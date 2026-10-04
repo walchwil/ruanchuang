@@ -531,3 +531,60 @@ closed and owned emulator/MySQL runtimes stopped. All test storage remained on D
 No cloud calls, downloads, pushes or production deployment occurred. Historical
 account provenance, remote multi-host acceptance, complete workflows, whole-app
 capacity, semantic recall and TTFT remain open; the full goal stays active.
+
+### SQL-only SparkyLink recommendation candidates (2026-10-04)
+
+Recommendations now also enumerate the existing account-owned `/sparky-links`
+summary API using its descending `(created_at,id)` cursor, 100 records per page.
+Strict validation rejects wrong accounts, invalid IDs/dates, non-advancing
+cursors and metadata containing long bodies. Only selected snapshots use the
+detail API; identity, dates and archive time must still match the selection.
+The original two text fields map to the existing recommendation response, with
+empty questions. No new SQL endpoint, table, schema or Android production code
+is needed. DailyBrief and SparkyLink identities remain separate namespaces.
+
+New accepted SparkyLink generation archives may record an explicit presentation
+basename and SHA-256 after verifying that the returned file is exactly the
+generator's owned result. An atomic `.recommendation` sidecar records the
+accepted request ID, owner and that hash. The accepted archive commits before
+the sidecar: a sidecar failure can retry without rerunning generation. Replaying
+the same accepted generation request can restore a lost sidecar if its original
+file survives unchanged. File-only generation without a request ID and old
+archives without this binding remain unbound. No dates, filenames or matching
+text are used to infer an old snapshot's identity. Independent same-text SQL
+records and unbound owned files remain distinct. Matched originals retain
+their original mtime heuristic; SQL-only snapshots use archive time.
+
+A changed file hash invalidates the old binding and retains both the new owned
+file and archived SQL snapshot as independent candidates. Malformed receipts,
+missing bound SQL rows, invalid history, deleted selections and outages return
+retryable 503 and preserve originals. Optional presentation-copy read failure
+cannot discard the accepted generated result. Sidecars are inside the existing
+data backup scope. The original generator output schema, `.scope` cache protocol,
+API response and explicit regeneration behavior remain unchanged. Metadata
+enumeration still scales with history size and is not a true browsing log.
+
+This stage passed 37 backend checks: SparkyLink recommendations 6, DailyBrief SQL
+recommendations 6, file recommendations 3, durable SparkyLink generation 3,
+authorization 12, classroom inputs 7. The new 205-row long-body fixture read three
+summary pages without selecting insight/concepts and fetched one selected body.
+All 11 isolated real MySQL checks passed, including a new 103-row keyset/projection
+check and cross-account detail rejection. Original code reproduced empty SQL-only
+recommendations and omitted candidates. An initial new test imported a TestCase
+class directly, causing unittest to rediscover it after fixture cleanup; switching
+to a module reference fixed the test lifecycle without production changes.
+
+The actual Android runner passed login/online/restore. After deleting both known
+gateway files it recovered DailyBrief SQL content, then the service-authenticated
+fixture removed its DailyBrief rows and inserted only SparkyLink SQL snapshots.
+Compose displayed their account-specific insight and concepts, logout hid them,
+and actual uninstall/reinstall plus same-account login retrieved them again.
+Existing account-switch, delayed response, shaped 503 and malformed JSON checks
+remain. The first native attempt failed because a new helper queried protected
+fixture state before logging in after logout; the helper now logs in first.
+No authorization/product behavior was weakened and that run is not counted as
+passed. Both APKs compiled; unchanged 120 JVM results were reused. Default hash
+and endpoints remain as above, network probes are null and fixture ports stopped.
+All runtime/storage/logs remain on D; no downloads, cloud calls, pushes or
+deployment. Full workflow/capacity/remote-store and classroom-quality/TTFT
+acceptance and original historical account provenance remain open.

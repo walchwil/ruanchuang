@@ -67,8 +67,10 @@ class RecommendationRuntimeTest {
     }
     private suspend fun show(owner: Int) {
         login(owner)
-        waitUntil("account $owner recommendation") { visible("Native private recommendation $owner") }
-        assertFalse(visible("Native private recommendation ${3 - owner}"))
+        val sparky = audit().get("recommendation_sparky_only").asBoolean
+        val title = if (sparky) "Native Sparky recommendation" else "Native private recommendation"
+        waitUntil("account $owner recommendation") { visible("$title $owner") }
+        assertFalse(visible("$title ${3 - owner}"))
     }
 
     @Test fun renderedRecommendationFollowsAccountAndRejectsFailedOrLateResponses() = runBlocking {
@@ -80,13 +82,16 @@ class RecommendationRuntimeTest {
                 if (phase == "restore") {
                     assertNull(session.userIdFlow.first()); assertNull(session.tokenFlow.first()); login(1)
                     assertTrue(audit().get("recommendation_files_removed").asBoolean)
+                    assertTrue(audit().get("recommendation_sparky_only").asBoolean)
                 }
-                assertEquals("Native concept 1", fetchRecommendation(1)!!.key_concepts)
+                val initialTitle = if (phase == "restore") "Native Sparky recommendation" else "Native private recommendation"
+                val initialConcept = if (phase == "restore") "Native Sparky concept 1" else "Native concept 1"
+                assertEquals(initialConcept, fetchRecommendation(1)!!.key_concepts)
                 ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                     scenario.onActivity { it.setContent { HelpStuAgentTheme { PastContentPage(onBack = {}) } } }
-                    waitUntil("original account recommendation") { visible("Native private recommendation 1") }
+                    waitUntil("original account recommendation") { visible("$initialTitle 1") }
                     session.clearUserSession()
-                    waitUntil("private content hidden on logout") { !visible("Native private recommendation 1") }
+                    waitUntil("private content hidden on logout") { !visible("$initialTitle 1") }
                     show(2)
                     if (phase == "online") {
                         show(1)
@@ -120,8 +125,18 @@ class RecommendationRuntimeTest {
                         assertTrue(audit().get("recommendation_files_removed").asBoolean)
                     }
                     show(1)
+                    if (phase == "online") {
+                        control(1, "sparky_only")
+                        show(2)
+                        show(1)
+                        assertEquals("Native Sparky concept 1", fetchRecommendation(1)!!.key_concepts)
+                        assertTrue(visible("Native Sparky concept 1"))
+                    }
                     session.clearUserSession()
-                    waitUntil("final logout hides private recommendation") { !visible("Native private recommendation 1") && !visible("Native private recommendation 2") }
+                    waitUntil("final logout hides private recommendation") {
+                        !visible("Native private recommendation 1") && !visible("Native private recommendation 2") &&
+                            !visible("Native Sparky recommendation 1") && !visible("Native Sparky recommendation 2")
+                    }
                 }
             }
             else -> fail("Unknown recommendation phase $phase")
