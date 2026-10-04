@@ -1,5 +1,7 @@
 # Database setup
 
+Stage handoff: [REFACTOR_DELIVERY.md](../REFACTOR_DELIVERY.md). The Android import permission lifecycle and latest evidence are recorded below and in `help_stu_agent/STORAGE_REFACTOR_STATUS.md`.
+
 The project has two persistence roles:
 
 - **Learning_DB** stores users, source documents, briefs, review logs, and
@@ -740,3 +742,29 @@ This is not a whole-app long-term capacity benchmark. PDF persisted URI grants
 still need verified-input/shared-reference retirement; historical ownership,
 production/remote-storage acceptance, true device change, external picker and
 classroom recall/TTFT remain open. The full goal stays active.
+
+### Android import read permissions (2026-10-04)
+
+PDF selection uses temporary Android access. Submission journals source URIs
+before taking persistent read permission and publishing the complete PDF batch
+or photo Room references under a shared process lock. Both importers retain
+permission while any account still needs an uncopied source. Cleanup checks
+private-copy size and SHA-256 before releasing known read grants; cancellation
+only retires the explicitly cancelled consumer. Unknown old grants, damaged
+PDF evidence, unattributed originals, and unfinished legacy PDF work remain
+protected. Periodic idle maintenance retries journaled cleanup. Room remains
+schema 16 and SQL schemas are unchanged by this phase.
+
+`test/verify_android_import_permissions.ps1` passed four native invocations on
+Android 35 with a separate test APK provider/Activity and actual OS persisted
+grants, including cross-account PDF/photo sharing and a force-stop between
+grant acquisition and intent publication. 125 JVM checks passed. Full PDF and
+photo recovery workflows each passed six phases, including real reinstall;
+the photo workflow also rebooted Android. Its first rerun encountered a
+connection failure immediately after reboot; only the audit wait now retries
+IOExceptions within its original deadline, with HTTP/data assertions intact.
+
+No real system-picker navigation, production rollout, remote multi-host
+storage, historical account recovery, long-term whole-app capacity or classroom
+semantic recall/TTFT acceptance is implied by these checks. The root handoff
+records the remaining deployment gates.
