@@ -1,3 +1,7 @@
+## 2026-10-07：PDF 工作流解耦
+
+最新应用交付见 [PDF_WORKFLOW_DELIVERY.md](../PDF_WORKFLOW_DELIVERY.md)：各模块按完成状态独立同步；128 项 JVM、新工作流 5 次与旧协议 6 次 Android 原生验收通过。Room 仍为 16，存储与账号隔离机制保留。下文 APK 哈希及 125 项测试描述的是 10 月 4 日存储阶段。
+
 ## 2026-10-04：技术债 2～5 本轮交付
 
 阶段交付总览见 [REFACTOR_DELIVERY.md](../REFACTOR_DELIVERY.md)；最新授权生命周期与验证见本文最后一节。

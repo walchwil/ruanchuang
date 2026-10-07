@@ -1,4 +1,4 @@
-param([string]$Serial = 'emulator-5554', [ValidateSet('question','pdf','photo','recommendation','meeting')][string]$Workflow = 'question', [switch]$MeetingEarlyReinstall)
+param([string]$Serial = 'emulator-5554', [ValidateSet('question','pdf','pdf_dag','photo','recommendation','meeting')][string]$Workflow = 'question', [switch]$MeetingEarlyReinstall)
 $ErrorActionPreference = 'Stop'
 $workspace = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if ((Split-Path -Qualifier $workspace) -ne 'D:' -or $Serial -notmatch '^emulator-\d+$') { throw 'Use a disposable emulator and D: storage' }
@@ -23,6 +23,7 @@ $log = Join-Path $env:TEMP ('android-' + $Workflow + '-recovery.log')
 $testMethod = switch ($Workflow) {
     'question' { 'com.example.help_stu_agent.QuestionRecoveryRuntimeTest#offlineQueueLinkedHistoryClearAndRealReinstall' }
     'pdf' { 'com.example.help_stu_agent.PdfRecoveryRuntimeTest#offlinePdfSurvivesProcessAndServerRestartAndReinstall' }
+    'pdf_dag' { 'com.example.help_stu_agent.PdfRecoveryRuntimeTest#independentModulesPublishBeforeBriefAndRecoverWithoutPhone' }
     'photo' { 'com.example.help_stu_agent.PhotoRecoveryRuntimeTest#offlinePhotoSurvivesDeviceAndServerRestartAndReinstall' }
     'recommendation' { 'com.example.help_stu_agent.RecommendationRuntimeTest#renderedRecommendationFollowsAccountAndRejectsFailedOrLateResponses' }
     'meeting' { 'com.example.help_stu_agent.MeetingRecoveryRuntimeTest#realRecordingSurvivesDeviceAndServerRestartAndReinstall' }
@@ -144,6 +145,25 @@ try {
         Invoke-Phase 'offline_clear'
         Set-Network $true
         Invoke-Phase 'clear_online'
+    } elseif ($Workflow -eq 'pdf_dag') {
+        Invoke-Phase 'partial'
+        Set-Network $false
+        & $adb -s $Serial shell am force-stop com.example.help_stu_agent
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot stop the PDF DAG test process' }
+        Stop-Helper $gatewayHelper
+        $gatewayHelper = Start-Helper $gatewayFixture $true
+        $fixtureHeaders = @{ 'X-Internal-Token' = 'native-acceptance-only-service-key' }
+        $recovered = $false
+        for ($attempt = 0; $attempt -lt 150; $attempt++) {
+            $history = Invoke-RestMethod 'http://127.0.0.1:18000/api/v1/knowledge-cards?user_id=1' -Headers $fixtureHeaders -TimeoutSec 2
+            if (@($history).Count -eq 1) { $recovered = $true; break }
+            Start-Sleep -Milliseconds 250
+        }
+        $recoveryAudit = Invoke-RestMethod 'http://127.0.0.1:18001/native/audit' -Headers $fixtureHeaders -TimeoutSec 2
+        if (-not $recovered -or $recoveryAudit.pdf_calls.brief -ne 2 -or @($recoveryAudit.pdf_calls.tree).Count -ne 1 -or $recoveryAudit.pdf_calls.elite -ne 1 -or $recoveryAudit.workflow_uploads -ne 2) { throw 'DAG autonomous recovery repeated committed work or needed the phone' }
+        Write-Output 'Independent brief finished and published after gateway restart while Android remained offline/stopped'
+        Set-Network $true
+        Invoke-Phase 'online'
     } elseif ($Workflow -eq 'pdf') {
         Invoke-Phase 'interrupted'
         & $adb -s $Serial shell am force-stop com.example.help_stu_agent

@@ -21,12 +21,13 @@ from run.services.elite_presentation import read_elite_ideas
 from run.services.pdf_derivatives import PdfDerivativeStore
 from run.services.pdf_history import replay_pdf_history, try_deliver_pdf_tree
 from run.services.pdf_jobs import PdfJobConflict, PdfJobStore
+from run.services.pdf_workflows import PdfWorkflowStore
 from run.services.sparky_history import _generation_lock, _archive_lock
 from run.services.screenshot_service import atomic_write_bytes
 from skill.briefing_storage import atomic_write_text, build_daily_brief_create_payload, load_latest_handout, to_minimal_daily_brief_response
 
 
-def attach_pdf_routes(app, directory, audit, audit_lock):
+def attach_pdf_routes(app, directory, audit, audit_lock, *, workflow_mode=False):
     root = Path(__file__).resolve().parents[1]
     data = directory / "pdf-data"
     ideas = data / "elite_ideas"
@@ -39,6 +40,9 @@ def attach_pdf_routes(app, directory, audit, audit_lock):
         audit.setdefault("elite_interrupts", 0)
         audit.setdefault("elite_structure_calls", 0)
         audit.setdefault("elite_image_calls", [])
+        audit.setdefault("brief_blocks", 0)
+        audit.setdefault("workflow_uploads", 0)
+        audit.setdefault("lost_workflow_receipts", 0)
         _atomic_write_json(str(directory / "audit.json"), audit)
 
     def record(kind, digest=None):
@@ -66,6 +70,15 @@ def attach_pdf_routes(app, directory, audit, audit_lock):
 
     def brief(**kwargs):
         record("brief")
+        if workflow_mode:
+            with audit_lock:
+                block = audit["brief_blocks"] == 0
+                if block:
+                    audit["brief_blocks"] += 1
+                    _atomic_write_json(str(directory / "audit.json"), audit)
+            if block:
+                # Kill this first process after verifying other modules are already visible.
+                while True: time.sleep(.1)
         return {"user_id": kwargs["user_id"], "created_at": datetime.now(timezone.utc).isoformat(),
             "posterior_insight": "Native generated summary", "key_concepts": "Native PDF card body",
             "prompt_questions": ["Native review question"], "origin": "PDF"}
@@ -97,7 +110,7 @@ def attach_pdf_routes(app, directory, audit, audit_lock):
         kind = "case" if "案例标题" in prompt else "card"
         with audit_lock:
             case_count = sum(call["kind"] == "case" for call in audit["elite_image_calls"])
-            interrupt = kind == "case" and case_count == 1 and audit["elite_interrupts"] == 0
+            interrupt = not workflow_mode and kind == "case" and case_count == 1 and audit["elite_interrupts"] == 0
             if interrupt:
                 audit["elite_interrupts"] += 1
             else:
@@ -133,7 +146,7 @@ def attach_pdf_routes(app, directory, audit, audit_lock):
 
     def noop(*args, **kwargs): pass
 
-    namespace = dict(pending_meeting_transcriptions=lambda *args: [], app=app, asyncio=asyncio, os=os, time=time, json=json, Optional=Optional,
+    namespace = dict(pending_meeting_transcriptions=lambda *args: [], app=app, asyncio=asyncio, os=os, time=time, json=json, Optional=Optional, Path=Path,
         BackgroundTasks=BackgroundTasks, UploadFile=UploadFile, File=File, Form=Form, Query=Query,
         HTTPException=HTTPException, Response=Response, JSONResponse=JSONResponse,
         JobCreateResp=JobCreateResp, JobStatusResp=JobStatusResp, DailyBriefMinimalResponse=DailyBriefMinimalResponse,
@@ -150,9 +163,23 @@ def attach_pdf_routes(app, directory, audit, audit_lock):
         try_deliver_pdf_tree=try_deliver_pdf_tree, replay_pdf_history=replay_pdf_history, replay_owned_files=replay_owned_files,
         replay_link_archives=noop, replay_photo_archives=noop, replay_legacy_archives=noop,
         replay_card_reflections=noop, _update_briefing_via_llm=noop, generate_prompt_questions=noop)
+    namespace["PDF_WORKFLOWS"] = PdfWorkflowStore(namespace["PDF_JOBS"])
     names = {"create_pdf_job", "get_pdf_job", "get_pdf_job_result", "_run_knowledge_tree_job",
         "generate_handout", "_run_handout_job", "upload_pdf_generate_daily_brief", "_run_pdf_brief_job",
         "extract_elite_ideas", "api_get_elite_ideas", "_run_elite_generation_job", "_start_elite_history_replay", "_stop_elite_history_replay"}
     selected = [node for node in parse_gateway(root).body if getattr(node, "name", None) in names]
     if {node.name for node in selected} != names: raise RuntimeError("Actual PDF route inventory changed")
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(root / "run/server.py"), "exec"), namespace)
+    if workflow_mode:
+        from run.api import pdf_workflows as workflows
+        # Same production stage runner; only the imported cloud domain functions use the substitutes above.
+        source = ast.parse((root / "run/api/pdf_workflows.py").read_text(encoding="utf-8"))
+        runner = next(node for node in source.body if getattr(node, "name", None) == "_run_pdf_workflow_stage")
+        class SubstituteCloudImports(ast.NodeTransformer):
+            def visit_ImportFrom(self, node): return None
+        runner = SubstituteCloudImports().visit(runner)
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[runner], type_ignores=[])),
+            str(root / "run/api/pdf_workflows.py"), "exec"), namespace)
+        workflows.PDF_WORKFLOWS = namespace["PDF_WORKFLOWS"]
+        workflows._run_pdf_workflow_stage = namespace["_run_pdf_workflow_stage"]
+        app.include_router(workflows.router)

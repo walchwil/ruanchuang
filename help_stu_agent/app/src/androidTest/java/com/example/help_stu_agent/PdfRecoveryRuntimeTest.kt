@@ -21,6 +21,7 @@ import com.example.help_stu_agent.data.net.*
 import com.example.help_stu_agent.data.repo.*
 import com.example.help_stu_agent.designsystem.theme.HelpStuAgentTheme
 import com.example.help_stu_agent.ui.treeStructure.KnowledgeTreePageFromId
+import com.example.help_stu_agent.ui.eliteIdeas.EliteIdeasPage
 import com.example.help_stu_agent.ui.uploadPdf.*
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
@@ -244,6 +245,82 @@ class PdfRecoveryRuntimeTest {
                 session.clearUserSession()
             }
             else -> error("Use verify_android_workflow_recovery.ps1 -Workflow pdf")
+        }
+    }
+
+    @Test fun independentModulesPublishBeforeBriefAndRecoverWithoutPhone() = runBlocking {
+        require(BackendEndpoints.learning == "http://10.0.2.2:18000/" && BackendEndpoints.gateway == "http://10.0.2.2:18001/")
+        val phase = InstrumentationRegistry.getArguments().getString("pdfPhase")
+        println("Native PDF DAG acceptance phase: $phase")
+        fun verifyCalls(briefCount: Int) {
+            val data = audit()
+            val calls = data.getAsJsonObject("pdf_calls")
+            for (kind in listOf("tree", "handout")) assertEquals(listOf(savedHash()), calls.getAsJsonArray(kind).map { it.asString })
+            assertEquals(1, calls.get("elite").asInt)
+            assertEquals(briefCount, calls.get("brief").asInt)
+            assertEquals(1, data.get("elite_structure_calls").asInt)
+            assertEquals(6, data.getAsJsonArray("elite_image_calls").size())
+            assertEquals(2, data.get("workflow_uploads").asInt)
+            assertEquals(1, data.get("lost_workflow_receipts").asInt)
+        }
+        when (phase) {
+            "login", "offline" -> offlinePdfSurvivesProcessAndServerRestartAndReinstall()
+            "partial" -> {
+                val id = savedId()
+                PdfWorkQueue.recover(context, 1)
+                waitUntil("Elite publication while brief generation remains blocked") {
+                    val task = storage.requireTask(id, 1)
+                    task.workflowJobId != null && task.treeId != null && task.handoutFilename != null && task.eliteSaved
+                }
+                val partial = storage.requireTask(id, 1)
+                assertNull(partial.cardId)
+                assertNotEquals("completed", partial.state)
+                assertTrue(work(id).runAttemptCount > 0) // Accepted upload response was lost, stable retry reused the graph.
+                assertEquals(savedHash(), digest(original(id)))
+                assertEquals(1, api.getKnowledgeMapSummaries(1).size)
+                assertEquals(0, api.getKnowledgeCardSummaries(1).size)
+                val ready = ideas.syncRemoteSummaries()
+                assertEquals(2, ready.size)
+                for (idea in ready) assertTrue(ideas.getById(idea.id)!!.instancesJson.contains("Native generated case body"))
+                assertTrue(trees.loadJsonById(requireNotNull(partial.treeId))!!.contains("Native PDF concept"))
+                ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                    scenario.onActivity { activity -> activity.setContent {
+                        HelpStuAgentTheme { EliteIdeasPage(onBack = {}, onOpenIdeaDetail = { _, _ -> }) }
+                    } }
+                    waitUntil("actual Elite page before brief completion") {
+                        instrumentation.waitForIdleSync()
+                        texts().any { it.contains("Native generated idea") }
+                    }
+                    assertNull(storage.requireTask(id, 1).cardId)
+                }
+                assertEquals(1, audit().get("brief_blocks").asInt)
+                verifyCalls(1)
+            }
+            "online" -> {
+                val id = savedId()
+                PdfWorkQueue.recover(context, 1)
+                waitUntil("DAG checkpoint resumes to actual WorkManager success") { work(id).state == WorkInfo.State.SUCCEEDED }
+                assertFalse(original(id).exists())
+                waitUntil("independently committed module SQL histories") {
+                    api.getKnowledgeMapSummaries(1).size == 1 && api.getKnowledgeCardSummaries(1).size == 1 && api.getEliteIdeaSummaries(1).size == 2
+                }
+                verifyRemoteContent(render = true)
+                verifyCalls(2) // Only the interrupted, uncommitted brief model call repeats.
+            }
+            "restore" -> {
+                assertNull(session.userIdFlow.first())
+                assertFalse(marker.exists())
+                assertTrue(storage.tasks().isEmpty())
+                login(1)
+                verifyRemoteContent(render = true)
+                val calls = audit().getAsJsonObject("pdf_calls")
+                assertEquals(1, calls.getAsJsonArray("tree").size())
+                assertEquals(1, calls.getAsJsonArray("handout").size())
+                assertEquals(1, calls.get("elite").asInt)
+                assertEquals(2, calls.get("brief").asInt)
+                session.clearUserSession()
+            }
+            else -> error("Use verify_android_workflow_recovery.ps1 -Workflow pdf_dag")
         }
     }
 }

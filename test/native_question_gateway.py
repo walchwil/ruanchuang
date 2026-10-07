@@ -13,7 +13,7 @@ workflow = sys.argv[2] if len(sys.argv) > 2 else "question"
 resume = "--resume" in sys.argv[3:]
 marker = directory / "native-fixture.json"
 proof = {"version": 1, "workflow": workflow}
-if workflow not in {"question", "pdf", "photo", "recommendation", "meeting"} or directory.drive.upper() != "D:" or not directory.is_relative_to((ROOT / "data/test").resolve()):
+if workflow not in {"question", "pdf", "pdf_dag", "photo", "recommendation", "meeting"} or directory.drive.upper() != "D:" or not directory.is_relative_to((ROOT / "data/test").resolve()):
     raise RuntimeError("Use a fresh gateway fixture under D: project test storage")
 if resume:
     if not marker.is_file() or json.loads(marker.read_text()) != proof: raise RuntimeError("Cannot resume an unproved native fixture")
@@ -60,6 +60,7 @@ def native_qa(**kwargs):
 
 
 learning_qa.create_qa_system = native_qa
+knowledge.PDF_WORKFLOW_VERSION = 1 if workflow == "pdf_dag" else 0
 app.include_router(knowledge.router)
 
 
@@ -80,6 +81,15 @@ def snapshot():
 async def lose_first_committed_answer(request: Request, call_next):
     body = await request.json() if request.method == "POST" and request.url.path == "/api/v1/qa/ask" else {}
     response = await call_next(request)
+    if workflow == "pdf_dag" and request.url.path == "/v1/pdf/workflows" and response.status_code == 202:
+        with audit_lock:
+            audit["workflow_uploads"] += 1
+            lose = audit["lost_workflow_receipts"] == 0
+            if lose: audit["lost_workflow_receipts"] += 1
+            _atomic_write_json(str(directory / "audit.json"), audit)
+        if lose:
+            async for _ in response.body_iterator: pass
+            return JSONResponse({"detail": "Disposable fixture lost the accepted workflow response"}, status_code=503)
     if body.get("requestId") == "native-offline-original" and response.status_code == 200:
         with audit_lock:
             lose = audit["lost_receipts"] == 0
@@ -119,9 +129,9 @@ async def lose_first_committed_answer(request: Request, call_next):
     return response
 
 
-if workflow == "pdf":
+if workflow in {"pdf", "pdf_dag"}:
     from native_pdf_routes import attach_pdf_routes
-    attach_pdf_routes(app, directory, audit, audit_lock)
+    attach_pdf_routes(app, directory, audit, audit_lock, workflow_mode=workflow == "pdf_dag")
 elif workflow == "photo":
     from native_photo_routes import attach_photo_routes
     attach_photo_routes(app, directory, audit, audit_lock)

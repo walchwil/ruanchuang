@@ -3,6 +3,8 @@
 
 当前重构交付与验收边界见 [REFACTOR_DELIVERY.md](REFACTOR_DELIVERY.md)；存储部署见 [DB/README.md](DB/README.md)。
 
+2026-10-07 PDF 长链路解耦、新 APK 与前后端兼容验收见 [PDF_WORKFLOW_DELIVERY.md](PDF_WORKFLOW_DELIVERY.md)。
+
 ## 项目简介
 Oppo Edu App 是一个基于 AI 的智能教育辅助系统，为学习者提供全方位的知识管理和个性化学习支持。
 
