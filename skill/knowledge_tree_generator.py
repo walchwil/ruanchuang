@@ -21,14 +21,16 @@ import fitz  # PyMuPDF
 from typing import Any, Dict, List, Optional, Tuple
 
 from openai import OpenAI
+from httpx import Timeout
 from pydantic import BaseModel, Field
 
-from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, PDF_MODEL_HTTP_OPTIONS
+from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME
 
 # -------------------------
 # OpenAI 客户端
 # -------------------------
-client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL, **PDF_MODEL_HTTP_OPTIONS)
+client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL,
+                timeout=Timeout(180, connect=10), max_retries=0)
 
 # -------------------------
 # Pydantic 数据模型（用于校验）

@@ -5,11 +5,13 @@ import fitz
 import threading
 from datetime import datetime, timezone
 from openai import OpenAI
-from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR, PDF_MODEL_HTTP_OPTIONS
+from httpx import Timeout
+from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR
 from .briefing_storage import atomic_write_text
 
 # 初始化客户端
-client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL, **PDF_MODEL_HTTP_OPTIONS)
+client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL,
+                timeout=Timeout(180, connect=10), max_retries=0)
 
 # 讲义存储目录
 HANDOUT_DIR = os.path.join(os.path.dirname(OUTPUT_DIR), "handouts")

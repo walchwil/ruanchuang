@@ -14,6 +14,7 @@ import hashlib
 import requests
 import fitz  # PyMuPDF
 from openai import OpenAI
+from httpx import Timeout
 from datetime import datetime
 from pathlib import Path
 from run.services.sparky_history import _generation_lock, _archive_lock
@@ -22,11 +23,12 @@ from run.services.elite_generation import EliteGenerationCheckpoint
 from run.services.elite_history import owned_filename
 from run.services.screenshot_service import atomic_write_bytes
 from .briefing_storage import atomic_write_text
-from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR, PDF_MODEL_HTTP_OPTIONS
+from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR
 
 
 # 初始化客户端
-client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL, **PDF_MODEL_HTTP_OPTIONS)
+client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL,
+                timeout=Timeout(180, connect=10), max_retries=0)
 
 # 项目根目录（用于将落盘路径与启动 cwd 解耦）
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
