@@ -6,6 +6,8 @@ import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -50,6 +52,85 @@ data class PdfUiUpdate(
 )
 
 object PdfBackendPipeline {
+    /** One accepted server graph; consume each result as soon as its own stage commits. */
+    internal suspend fun runWorkflow(
+        task: PdfTask, input: java.io.File, publish: suspend (PdfWorkflowUpdate) -> Unit,
+        onUpdate: (PdfUiUpdate) -> Unit
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (task.workflowJobId == null) {
+            http.newCall(Request.Builder().url("$BASE_URL/knowledge_tree/health").get().build()).execute().use { response ->
+                if (response.code == 404) return@withContext false
+                if (!response.isSuccessful) throw java.io.IOException("PDF 服务暂不可用：HTTP ${response.code}")
+                val data = JSONObject(response.body?.string().orEmpty()).optJSONObject("data")
+                if (data?.optInt("pdfWorkflowVersion") != 1) return@withContext false
+            }
+        }
+        var jobId = task.workflowJobId
+        if (jobId == null) {
+            onUpdate(PdfUiUpdate(PdfStage.Uploading, 0f, "上传中…"))
+            val body = pdfUploadBody(task.userId, task.requestId,
+                PdfSourceMetadata(task.displayName, task.sourceUri, task.uploadDate)) { input.inputStream() }
+            val request = Request.Builder().url("$BASE_URL/v1/pdf/workflows").post(body).build()
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw java.io.IOException("上传失败：HTTP ${response.code}")
+                val acknowledgement = JSONObject(response.body?.string().orEmpty())
+                require(acknowledgement.getInt("version") == 1 && acknowledgement.getInt("userId") == task.userId &&
+                    acknowledgement.getString("requestId") == task.requestId) { "PDF workflow acknowledgement mismatch" }
+                val expected = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest("${task.userId}|${task.requestId}".toByteArray(Charsets.UTF_8))
+                    .joinToString("") { "%02x".format(it) }
+                jobId = acknowledgement.getString("jobId")
+                require(jobId == expected) { "PDF workflow job identity mismatch" }
+            }
+            // Persist acceptance before another GET; retries skip uploading this PDF again.
+            publish(PdfWorkflowUpdate(requireNotNull(jobId)))
+        }
+        val acceptedJob = requireNotNull(jobId)
+        val delivered = mutableSetOf<String>().apply {
+            if (task.treeId != null) add("tree")
+            if (task.handoutFilename != null) add("handout")
+            if (task.eliteSaved) add("elite")
+            if (task.cardId != null) add("brief")
+        }
+        val deadline = android.os.SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(8)
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val status = http.newCall(Request.Builder().url("$BASE_URL/v1/pdf/workflows/$acceptedJob?user_id=${task.userId}")
+                .get().build()).execute().use { response ->
+                if (!response.isSuccessful) throw java.io.IOException("轮询失败：HTTP ${response.code}")
+                JSONObject(response.body?.string().orEmpty())
+            }
+            require(status.getInt("version") == 1 && status.getString("jobId") == acceptedJob &&
+                status.getInt("userId") == task.userId && status.getString("requestId") == task.requestId &&
+                status.getString("pdfSha256") == task.sha256) { "PDF workflow status mismatch" }
+            val stages = status.getJSONObject("stages")
+            onUpdate(PdfUiUpdate(PdfStage.Processing, status.getDouble("progress").toFloat(), "解析与入库中…"))
+            var failure: Exception? = null
+            // Local save errors cannot prevent consuming other ready module results in this snapshot.
+            for (stage in listOf("handout", "tree", "brief", "elite")) {
+                if (stage in delivered || stages.getJSONObject(stage).getString("status") != "done") continue
+                try {
+                    currentCoroutineContext().ensureActive()
+                    val json = http.newCall(Request.Builder()
+                        .url("$BASE_URL/v1/pdf/workflows/$acceptedJob/results/$stage?user_id=${task.userId}")
+                        .get().build()).execute().use { response ->
+                        if (!response.isSuccessful) throw java.io.IOException("获取 $stage 失败：HTTP ${response.code}")
+                        response.body?.string() ?: throw java.io.IOException("PDF stage body missing")
+                    }
+                    publish(PdfWorkflowUpdate(acceptedJob, stage, json))
+                    delivered.add(stage)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                catch (error: Exception) { failure = error }
+            }
+            if (failure != null) throw failure
+            if (delivered.size == 4) return@withContext true
+            if (android.os.SystemClock.elapsedRealtime() >= deadline)
+                throw java.io.IOException("后端继续处理中，已保存各模块进度，稍后自动同步")
+            delay(1200)
+        }
+        @Suppress("UNREACHABLE_CODE") false
+    }
+
     internal suspend fun deliverCardReflection(task: com.example.help_stu_agent.data.repo.CardReflectionTask): com.example.help_stu_agent.data.net.KnowledgeCardSnapshot = withContext(Dispatchers.IO) {
         // Probe before calling an old server that would ignore the immutable card identity.
         http.newCall(Request.Builder().url("${BASE_URL}/knowledge_tree/health").get().build()).execute().use { health ->

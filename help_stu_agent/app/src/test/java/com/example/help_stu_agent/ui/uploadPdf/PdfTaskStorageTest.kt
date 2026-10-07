@@ -222,7 +222,7 @@ class PdfTaskStorageTest {
         val storage = PdfTaskStorage(directory)
         val task = task("late-failure")
         storage.reserve(listOf(task))
-        val backend = Backend(byteArrayOf(1, 2, 3)).apply { failAt = "saveElite" }
+        val backend = Backend(byteArrayOf(1, 2, 3)).apply { failAt = "saveCard" }
         try { resumePdfTask(storage, task.requestId, 7, backend.actions()); fail("expected save failure") } catch (_: IOException) { }
         assertTrue(File(directory, "${task.requestId}.brief.json").isFile)
         assertNull(storage.read(task.requestId)!!.cardId)
@@ -234,10 +234,95 @@ class PdfTaskStorageTest {
         backend.failAt = null
         resumePdfTask(PdfTaskStorage(directory), task.requestId, 7, backend.actions())
         assertEquals(1, backend.calls["brief"])
-        assertEquals(1, backend.calls["saveCard"])
+        assertEquals(2, backend.calls["saveCard"])
         assertEquals(1, backend.calls["tree"])
-        assertEquals(2, backend.calls["saveElite"])
+        assertEquals(1, backend.calls["saveElite"])
         assertEquals(2, backend.calls["finish"])
+    }
+
+    @Test fun workflowPublishesEliteBeforeTreeAndBriefAndResumesWithoutLegacyGeneration() = runBlocking {
+        withTimeout(5000) {
+            val directory = folder.newFolder("workflow-partial")
+            val storage = PdfTaskStorage(directory)
+            val request = task("workflow")
+            storage.reserve(listOf(request))
+            val backend = Backend(byteArrayOf(1, 2, 3))
+            val published = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val job = "a".repeat(64)
+            val actions = backend.actions().copy(workflow = { _, _, emit ->
+                emit(PdfWorkflowUpdate(job))
+                emit(PdfWorkflowUpdate(job, "handout", "{\"filename\":\"user7_workflow_handout.json\"}"))
+                emit(PdfWorkflowUpdate(job, "elite", "{\"filename\":\"user7_workflow_elite_ideas_db.json\"}"))
+                published.complete(Unit)
+                release.await()
+                throw IOException("phone disconnected before other modules finished")
+            })
+            val attempt = async {
+                try { resumePdfTask(storage, request.requestId, 7, actions); false }
+                catch (_: IOException) { true }
+            }
+            published.await()
+            val partial = storage.requireTask(request.requestId, 7)
+            assertTrue(partial.eliteSaved)
+            assertNull(partial.cardId)
+            assertNull(partial.treeId)
+            assertEquals(job, partial.workflowJobId)
+            assertEquals(1, backend.calls["saveElite"])
+            assertTrue(File(directory, "workflow.pdf").exists())
+            release.complete(Unit)
+            assertTrue(attempt.await())
+            val resumed = actions.copy(workflow = { accepted, _, emit ->
+                assertEquals(job, accepted.workflowJobId)
+                emit(PdfWorkflowUpdate(job, "tree", "{\"title\":\"tree\"}"))
+                emit(PdfWorkflowUpdate(job, "brief", "{\"key_concepts\":\"lesson\"}"))
+                true
+            })
+            val done = resumePdfTask(PdfTaskStorage(directory), request.requestId, 7, resumed)
+            assertEquals("completed", done.state)
+            assertEquals(1, backend.calls["saveElite"])
+            assertEquals(1, backend.calls["saveCard"])
+            assertFalse(listOf("tree", "handout", "elite", "brief").any { backend.calls.containsKey(it) })
+            assertFalse(File(directory, "workflow.pdf").exists())
+        }
+    }
+
+    @Test fun acceptedWorkflowCannotFallbackOrWriteResultsToAnotherLogin() = runBlocking {
+        val directory = folder.newFolder("workflow-account")
+        val storage = PdfTaskStorage(directory)
+        val request = task("workflow-account")
+        storage.reserve(listOf(request))
+        val backend = Backend(byteArrayOf(1))
+        val job = "b".repeat(64)
+        val actions = backend.actions().copy(workflow = { _, _, emit ->
+            emit(PdfWorkflowUpdate(job))
+            backend.owner = 8
+            emit(PdfWorkflowUpdate(job, "tree", "{\"title\":\"original owner\"}"))
+            true
+        })
+        try { resumePdfTask(storage, request.requestId, 7, actions); fail("account switch accepted") }
+        catch (_: IOException) { }
+        assertEquals(job, storage.requireTask(request.requestId, 7).workflowJobId)
+        assertFalse(backend.calls.containsKey("saveTree"))
+        backend.owner = 7
+        try { resumePdfTask(storage, request.requestId, 7, actions.copy(workflow = { _, _, _ -> false })); fail("workflow fell back") }
+        catch (_: IllegalArgumentException) { }
+        assertFalse(backend.calls.containsKey("tree"))
+    }
+
+    @Test fun differentPdfAttemptsProceedWhileSameIdentityWaits() = runBlocking {
+        withTimeout(5000) {
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val first = async { withPdfAttempt("7|one") { entered.complete(Unit); release.await() } }
+            entered.await()
+            val duplicate = async { withPdfAttempt("7|one") { "duplicate" } }
+            assertEquals("second", withPdfAttempt("7|two") { "second" })
+            assertFalse(duplicate.isCompleted)
+            release.complete(Unit)
+            first.await()
+            assertEquals("duplicate", duplicate.await())
+        }
     }
 
     @Test fun accountSwitchRetainsLateTreeForOriginalOwnerAndCancellationNeverResurrectsWork() = runBlocking {

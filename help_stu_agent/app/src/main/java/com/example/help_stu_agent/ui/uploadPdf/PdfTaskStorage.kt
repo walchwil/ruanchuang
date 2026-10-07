@@ -23,7 +23,8 @@ internal data class PdfTask(
     val uploadDate: String, val version: Int = 1, val state: String = "copying",
     val sha256: String? = null, val byteSize: Long? = null,
     val sourceDocId: Int? = null, val treeId: String? = null, val handoutFilename: String? = null,
-    val eliteFilename: String? = null, val eliteSaved: Boolean = false, val cardId: String? = null
+    val eliteFilename: String? = null, val eliteSaved: Boolean = false, val cardId: String? = null,
+    val workflowJobId: String? = null
 )
 
 /** Durable inputs and checkpoints are never part of the disposable cache budget. */
@@ -262,6 +263,7 @@ internal class PdfTaskStorage(private val directory: File) {
         task.sha256?.let { require(it.matches(Regex("[a-f0-9]{64}")) && task.byteSize!! > 0) }
         if (task.state in setOf("ready", "completed")) require(task.sha256 != null)
         task.sourceDocId?.let { require(it > 0) }
+        task.workflowJobId?.let { require(it.matches(Regex("[a-f0-9]{64}"))) }
         task.treeId?.let { require(it.matches(Regex("[A-Za-z0-9_-]{1,160}"))) }
         task.cardId?.let { require(it == "${task.requestId}_card") }
         task.handoutFilename?.let { require(it.startsWith("user${task.userId}_") && it.endsWith("_handout.json") && it.matches(Regex("[A-Za-z0-9_.-]+"))) }

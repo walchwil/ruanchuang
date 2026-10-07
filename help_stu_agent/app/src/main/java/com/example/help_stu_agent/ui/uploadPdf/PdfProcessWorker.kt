@@ -20,6 +20,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -38,8 +40,11 @@ internal data class PdfTaskActions(
     val saveElite: suspend (PdfTask, String) -> Unit,
     val saveCard: suspend (PdfTask, String) -> String,
     val finishSource: suspend (PdfTask) -> Unit,
-    val inputReady: suspend (PdfTask) -> Unit = {}
+    val inputReady: suspend (PdfTask) -> Unit = {},
+    val workflow: (suspend (PdfTask, File, suspend (PdfWorkflowUpdate) -> Unit) -> Boolean)? = null
 )
+
+internal data class PdfWorkflowUpdate(val jobId: String, val stage: String? = null, val json: String? = null)
 
 /** Every completed step is committed before the next external call. */
 internal suspend fun resumePdfTask(storage: PdfTaskStorage, requestId: String, owner: Int, actions: PdfTaskActions): PdfTask {
@@ -59,6 +64,49 @@ internal suspend fun resumePdfTask(storage: PdfTaskStorage, requestId: String, o
         val sourceId = actions.createSource(task)
         task = storage.update(requestId, owner) { it.copy(sourceDocId = sourceId) }
     }
+    // Existing partially processed intents retain their original protocol/identities.
+    if (actions.workflow != null && (task.workflowJobId != null ||
+            task.treeId == null && task.handoutFilename == null && task.eliteFilename == null && task.cardId == null)) {
+        val handled = actions.workflow.invoke(task, input) { update ->
+            task = storage.requireTask(requestId, owner)
+            if (task.workflowJobId == null) task = storage.update(requestId, owner) { it.copy(workflowJobId = update.jobId) }
+            require(task.workflowJobId == update.jobId) { "PDF workflow identity changed" }
+            if (update.stage != null) {
+                checkAccount()
+                val body = requireNotNull(update.json)
+                when (update.stage) {
+                    "tree" -> if (task.treeId == null) {
+                        val id = actions.saveTree(task, body)
+                        task = storage.update(requestId, owner) { it.copy(treeId = id) }
+                    }
+                    "handout" -> if (task.handoutFilename == null) {
+                        val name = com.google.gson.JsonParser().parse(body).asJsonObject["filename"].asString
+                        task = storage.update(requestId, owner) { it.copy(handoutFilename = name) }
+                    }
+                    "elite" -> if (!task.eliteSaved) {
+                        val name = com.google.gson.JsonParser().parse(body).asJsonObject["filename"].asString
+                        task = storage.update(requestId, owner) { it.copy(eliteFilename = name) }
+                        actions.saveElite(task, name)
+                        task = storage.update(requestId, owner) { it.copy(eliteSaved = true) }
+                    }
+                    "brief" -> if (task.cardId == null) {
+                        val saved = storage.readBrief(requestId, owner) ?: storage.saveBrief(requestId, owner, body)
+                        val id = actions.saveCard(task, saved)
+                        task = storage.update(requestId, owner) { it.copy(cardId = id) }
+                    }
+                    else -> throw IOException("服务器返回未知 PDF 阶段")
+                }
+            }
+        }
+        if (handled) {
+            task = storage.requireTask(requestId, owner)
+            checkAccount()
+            require(task.treeId != null && task.handoutFilename != null && task.eliteSaved && task.cardId != null)
+            actions.finishSource(task)
+            return storage.complete(requestId, owner)
+        }
+        require(task.workflowJobId == null) { "Accepted workflow cannot fall back to the legacy pipeline" }
+    }
     if (task.treeId == null) {
         checkAccount()
         val tree = actions.generateTree(task, input)
@@ -76,11 +124,6 @@ internal suspend fun resumePdfTask(storage: PdfTaskStorage, requestId: String, o
         val filename = actions.generateElite(task, requireNotNull(task.handoutFilename))
         task = storage.update(requestId, owner) { it.copy(eliteFilename = filename) }
     }
-    val brief = if (task.cardId == null) {
-        checkAccount()
-        storage.readBrief(requestId, owner) ?: storage.saveBrief(requestId, owner,
-            actions.generateBrief(task, requireNotNull(task.handoutFilename)))
-    } else null
     if (!task.eliteSaved) {
         checkAccount()
         actions.saveElite(task, requireNotNull(task.eliteFilename))
@@ -88,7 +131,9 @@ internal suspend fun resumePdfTask(storage: PdfTaskStorage, requestId: String, o
     }
     if (task.cardId == null) {
         checkAccount()
-        val cardId = actions.saveCard(task, requireNotNull(brief))
+        val brief = storage.readBrief(requestId, owner) ?: storage.saveBrief(requestId, owner,
+            actions.generateBrief(task, requireNotNull(task.handoutFilename)))
+        val cardId = actions.saveCard(task, brief)
         task = storage.update(requestId, owner) { it.copy(cardId = cardId) }
     }
     checkAccount()
@@ -97,7 +142,8 @@ internal suspend fun resumePdfTask(storage: PdfTaskStorage, requestId: String, o
 }
 
 class PdfProcessWorker(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
-    override suspend fun doWork(): Result = withPdfAttempt { runAttempt() }
+    override suspend fun doWork(): Result = withPdfAttempt(
+        "${inputData.getInt(KEY_USER_ID, 0)}|${inputData.getString(KEY_REQUEST_ID) ?: id}") { runAttempt() }
 
     private suspend fun runAttempt(): Result = withContext(Dispatchers.IO) {
         val uriStr = inputData.getString(KEY_URI) ?: return@withContext Result.failure()
@@ -134,6 +180,9 @@ class PdfProcessWorker(appContext: Context, params: WorkerParameters) : Coroutin
             val result = resumePdfTask(storage, requestId, owner, PdfTaskActions(
                 currentUser = { userManager.userIdFlow.first() },
                 inputReady = { ImportUriPermissions.releaseUnused(applicationContext, listOf(it.sourceUri)) },
+                workflow = { task, file, publish -> PdfBackendPipeline.runWorkflow(task, file, publish) {
+                    push(it.stage.name, 0.05f + it.progress01 * 0.9f, it.statusText)
+                } },
                 openSource = { applicationContext.contentResolver.openInputStream(it.toUri()) },
                 createSource = { task ->
                     push("Init", 0.05f, "正在同步文档信息至云端...")
@@ -214,7 +263,10 @@ class PdfProcessWorker(appContext: Context, params: WorkerParameters) : Coroutin
     }
 }
 
-// WorkManager retries are independent, while each attempt remains serial in this app process.
-// ponytail: a single process lock; use per-account locks if concurrent account execution becomes necessary.
-private val pdfAttemptMutex = Mutex()
-internal suspend fun <T> withPdfAttempt(block: suspend () -> T): T = pdfAttemptMutex.withLock { block() }
+private val pdfAttemptSlots = Semaphore(2)
+// ponytail: 32 fixed lock stripes bound memory; a rare collision serializes unrelated tasks.
+private val pdfAttemptLocks = Array(32) { Mutex() }
+internal suspend fun <T> withPdfAttempt(identity: String = "legacy", block: suspend () -> T): T =
+    pdfAttemptLocks[(identity.hashCode() and Int.MAX_VALUE) % pdfAttemptLocks.size].withLock {
+        pdfAttemptSlots.withPermit { block() }
+    }
