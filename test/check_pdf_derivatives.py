@@ -26,6 +26,7 @@ from trusted_client import TestClient
 from pydantic import BaseModel
 from run.services.pdf_derivatives import PdfDerivativeStore
 from run.services.pdf_jobs import PdfJobConflict, PdfJobStore
+from run.services.pdf_workflows import PdfWorkflowStore
 from skill.briefing_storage import load_latest_handout, to_minimal_daily_brief_response
 
 
@@ -130,6 +131,7 @@ class PdfDerivativeCheck(unittest.TestCase):
             _build_daily_brief_create_payload=daily_payload, time=time, os=os,
             project_root=str(self.directory), ELITE_IDEAS_DIR=str(self.directory), pending_elite_generations=lambda *args: [],
             PDF_JOBS=PdfJobStore(self.directory / "trees"),
+            PDF_WORKFLOWS=PdfWorkflowStore(PdfJobStore(self.directory / "trees")),
             replay_owned_files=lambda *args: None, replay_link_archives=lambda *args: None,
             replay_legacy_archives=lambda *args: None,
             replay_card_reflections=lambda *args: None, _update_briefing_via_llm=None, generate_prompt_questions=None,

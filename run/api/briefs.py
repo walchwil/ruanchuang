@@ -27,7 +27,7 @@ async def api_generate_daily_briefing(request: DailyBriefingRequest):
     - source_handouts   : 当天参与合成的讲义标题列表
     """
     try:
-        result = generate_daily_briefing(
+        result = await asyncio.to_thread(generate_daily_briefing,
             user_id=request.user_id,
             target_date=request.target_date,
         )
@@ -68,7 +68,7 @@ async def api_update_daily_briefing(request: UpdateBriefingRequest):
             result = await asyncio.to_thread(complete_card_reflection, request.model_dump(), project_root,
                 _update_briefing_via_llm, generate_prompt_questions)
             return JSONResponse(result)
-        result = update_daily_briefing(
+        result = await asyncio.to_thread(update_daily_briefing,
             user_id=request.user_id,
             user_reflect=request.user_reflect,
             target_date=request.target_date,

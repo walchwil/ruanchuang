@@ -14,6 +14,7 @@ from run.services.knowledge_index import flatten_tree_to_docs as _kt_flatten_tre
 from run.services.knowledge_questions import QuestionCleared, QuestionAnswerPending, _time as _question_time
 
 router = APIRouter()
+PDF_WORKFLOW_VERSION = 1
 _KT_SESSION_LOCK = threading.Lock()
 _KT_QA_SESSIONS = OrderedDict()
 
@@ -90,7 +91,7 @@ def _kt_get_or_create_session(session_id: str, user_id=None, tree_id=None, map_i
 def knowledge_tree_health():
     with _KT_SESSION_LOCK:
         sessions = len(_KT_QA_SESSIONS)
-    return _kt_create_response(200, "healthy", {"sessions": sessions, "cardReflectionVersion": 1})
+    return _kt_create_response(200, "healthy", {"sessions": sessions, "cardReflectionVersion": 1, "pdfWorkflowVersion": PDF_WORKFLOW_VERSION})
 
 
 @router.post("/api/v1/documents/add")

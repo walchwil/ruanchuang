@@ -61,7 +61,7 @@ from run.api.gateway_schemas import (
     SparkLinkBriefRequest,
     EliteIdeaCardDbResponse
 )
-from run.services.job_stores import QUESTION_JOBS, PDF_JOBS, PDF_DERIVATIVES
+from run.services.job_stores import QUESTION_JOBS, PDF_JOBS, PDF_DERIVATIVES, PDF_WORKFLOWS
 from run.api.knowledge import (
     router as knowledge_router,
     _answer_knowledge_question,
@@ -153,6 +153,8 @@ app.include_router(briefs_router)
 app.include_router(recommendations_router)
 app.include_router(screenshots_router)
 app.include_router(activities_router)
+from run.api.pdf_workflows import router as pdf_workflows_router
+app.include_router(pdf_workflows_router)
 
 
 @app.post("/register", response_model=RegisterResponse)
@@ -280,6 +282,8 @@ async def _start_elite_history_replay():
                 pending += [("handout", job_id) for job_id in await asyncio.to_thread(PDF_DERIVATIVES.inputs.pending_ids)]
                 pending += [("brief", job_id) for job_id in await asyncio.to_thread(PDF_DERIVATIVES.pending_briefs)]
                 pending += [("elite", filename) for filename in await asyncio.to_thread(pending_elite_generations, ELITE_IDEAS_DIR)]
+                # New accepted DAG stages have their own bounded admission and retry receipts.
+                pending = [(kind, identity) for kind, identity in pending if not PDF_WORKFLOWS.managed(kind, identity)]
                 meetings = await asyncio.to_thread(pending_meeting_transcriptions, project_root)
                 if meetings:
                     offset = recovery_round % len(meetings)
@@ -397,7 +401,7 @@ async def process_pdf(file: UploadFile = File(...)):
         raise HTTPException(status_code=500, detail=f"文件上传失败: {e}")
 
     try:
-        result = process_pdf_file(file_path, filename=file.filename)
+        result = await asyncio.to_thread(process_pdf_file, file_path, filename=file.filename)
         return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -446,7 +450,7 @@ async def generate_handout(
         raise HTTPException(status_code=500, detail=f"文件上传失败: {e}")
 
     try:
-        handout_result = process_pdf_to_handout(file_path, filename=filename)
+        handout_result = await asyncio.to_thread(process_pdf_to_handout, file_path, filename=filename)
 
         # 新增 handout 后，自动生成对应 elite ideas（不阻塞主请求）
         archived_at = None
@@ -503,7 +507,7 @@ async def upload_pdf_generate_daily_brief(
             source_file=source_file,
             handout_filename=handout_filename,
         )
-        full_payload = process_handout_to_daily_brief_for_db(
+        full_payload = await asyncio.to_thread(process_handout_to_daily_brief_for_db,
             handout=handout,
             user_id=user_id,
             origin="PDF",

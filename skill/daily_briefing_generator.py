@@ -6,7 +6,7 @@ from typing import Any
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
 from openai import OpenAI
-from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR
+from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR, PDF_MODEL_HTTP_OPTIONS
 from .review_schedule import EBBINGHAUS_INTERVALS, advance_review
 from .briefing_storage import (
     find_daily_brief_path,
@@ -20,7 +20,7 @@ from .briefing_storage import (
 import requests
 
 # 初始化客户端
-client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL)
+client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL, **PDF_MODEL_HTTP_OPTIONS)
 
 # 讲义存储目录（与 lecture_handout_generator 保持一致）
 HANDOUT_DIR = os.path.join(os.path.dirname(OUTPUT_DIR), "handouts")

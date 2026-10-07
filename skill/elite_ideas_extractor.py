@@ -22,11 +22,11 @@ from run.services.elite_generation import EliteGenerationCheckpoint
 from run.services.elite_history import owned_filename
 from run.services.screenshot_service import atomic_write_bytes
 from .briefing_storage import atomic_write_text
-from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR
+from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR, PDF_MODEL_HTTP_OPTIONS
 
 
 # 初始化客户端
-client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL)
+client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL, **PDF_MODEL_HTTP_OPTIONS)
 
 # 项目根目录（用于将落盘路径与启动 cwd 解耦）
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))

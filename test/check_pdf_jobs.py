@@ -24,6 +24,7 @@ from trusted_client import TestClient
 from pydantic import BaseModel
 from run.services.pdf_jobs import PdfJobConflict, PdfJobStore
 from run.services.pdf_derivatives import PdfDerivativeStore
+from run.services.pdf_workflows import PdfWorkflowStore
 
 
 class PdfJobsCheck(unittest.TestCase):
@@ -43,6 +44,7 @@ class PdfJobsCheck(unittest.TestCase):
         namespace = dict(pending_meeting_transcriptions=lambda *args: [], app=app, Optional=Optional, BaseModel=BaseModel, asyncio=asyncio,
             BackgroundTasks=BackgroundTasks, UploadFile=UploadFile, File=File, Form=Form, Query=Query,
             HTTPException=HTTPException, JSONResponse=JSONResponse, PDF_JOBS=self.store,
+            PDF_WORKFLOWS=PdfWorkflowStore(self.store),
             PdfJobConflict=PdfJobConflict, process_bytes_to_knowledge_tree=self.generator,
             PDF_DERIVATIVES=PdfDerivativeStore(self.directory / "derivatives"),
             _build_daily_brief_create_payload=lambda body: body, handout_to_markdown=lambda body: "",
