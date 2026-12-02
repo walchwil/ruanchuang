@@ -1,3 +1,19 @@
+## Model protocol — 2026-10-10
+
+Project-owned model calls use the Responses API, including PDF processing,
+classroom LangGraph, chat, learning analysis, screenshots and Sparky.
+Install the updated `openai==3.28.0` dependency before starting these services.
+Application instructions are sent in `instructions`; dialogue and native tool
+results are sent in `input`. There is no Chat Completions fallback.
+Classroom history stays local (`store=False`) and preserves native output and
+encrypted reasoning for tool round trips and recovery of older journals.
+
+The default-key `gpt-6-luna` probe succeeded. The selected `gpt-6.1-sol` completed
+diagnosis, background learning analysis and a short follow-up through Responses.
+Bocha search still returns HTTP 403; a model's search decision and final answer
+after that error do not establish successful online verification. See
+[current classroom verification](../CLASSROOM_LEARNING_MEMORY_DELIVERY.md).
+
 ## Current debt fixes — 2026-10-04
 
 This section supersedes older phase notes below where they describe missing
@@ -393,6 +409,10 @@ The phone persists input before HTTP and checks capability/receipt before
 retiring its pending task. Native Android and production rollout need acceptance.
 
 ## SparkyLink classroom inputs (2026-10-04)
+
+The 2026-10-10 cache-first LangGraph runtime and nightly five-day discovery are
+documented in [SPARKY_CACHE_DELIVERY.md](../SPARKY_CACHE_DELIVERY.md). Reload both
+the Learning API and gateway to activate the new SQL routes and scheduler.
 
 Deploy Learning_DB `GET /api/v1/daily-briefs/learning-inputs` and its additive
 indexes before deploying the generator. The endpoint uses account, stored

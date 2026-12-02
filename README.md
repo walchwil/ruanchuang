@@ -5,6 +5,8 @@
 
 2026-10-07 PDF 长链路解耦、新 APK 与前后端兼容验收见 [PDF_WORKFLOW_DELIVERY.md](PDF_WORKFLOW_DELIVERY.md)。
 
+跨网络 APK 体验与本机一键启动可使用 [start-demo.ps1](scripts/start-demo.ps1) 和 [build-demo-apk.ps1](scripts/build-demo-apk.ps1)。
+
 ## 项目简介
 Oppo Edu App 是一个基于 AI 的智能教育辅助系统，为学习者提供全方位的知识管理和个性化学习支持。
 
@@ -61,6 +63,14 @@ python DB/check_schema.py
 `MYSQL_ROOT_PASSWORD` 和 `MYSQL_PASSWORD`。需要启用 RAG 容器依赖时，将
 `compose.yaml` 中的 `INSTALL_KNOWLEDGE_TREE_DEPS` 改为 `1`；只做离线链路验证时可设置
 `KNOWLEDGE_TREE_EMBEDDING_MODE=hash`。
+
+本机服务使用 `D:\oppo_edu_app\.venv\Scripts\python.exe`，第三方依赖与 Conda base 隔离。
+运行 `./scripts/setup-knowledge-tree.ps1` 默认安装 Torch 2.8.0 CUDA 12.6 版，适配本机 RTX 2070；
+无 NVIDIA GPU 的机器可显式选择 `-TorchBackend cpu` 并将 `KNOWLEDGE_TREE_EMBEDDING_DEVICE` 设为 `auto` 或 `cpu`。
+设备配置 `auto` 优先使用 CUDA，`cuda` 要求 GPU 可用。本机配置为 `cuda`，启动前会实际编码并打印模型设备，
+可用 `./.venv/Scripts/python.exe -m knowledge_tree.check_runtime --require-cuda` 核查。
+实际 API 进程也会在启动阶段检查编码及 Chroma 客户端，成功后才接收请求；首次模型和客户端创建有并发保护。
+模型、安装缓存和临时文件都保存在 D 盘；安装 CUDA 版 Torch 不需要另装完整 CUDA Toolkit。
 
 知识树问答接口 `/api/v1/qa/ask` 继续兼容原来的 `sessionId` 和 `query`，前端可以额外传入
 `treeId`、`nodeId`、`nodePath`、`nodeTitle`、`userId`。服务会把提问轨迹写入
