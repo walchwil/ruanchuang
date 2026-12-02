@@ -5,47 +5,21 @@
 - 设置环境变量 `CHAT_DISABLE_LLM=1`：不调用外部 LLM，直接返回规则化回复（方便离线/测试）。
 - 设置环境变量 `CHAT_FALLBACK_ON_LLM_ERROR=1`：LLM 调用失败时不抛异常，返回降级回复。
 """
+from skill.responses_api import response_request, response_text
 
 import os
 import json
 from datetime import datetime
 from typing import List, Dict, Optional
 from openai import OpenAI
-from skill.config import (
-    ZHIZENGZENG_BASE_URL,
-    ZHIZENGZENG_API_KEY,
-    MODEL_NAME,
-    DEEPSEEK_BASE_URL,
-    DEEPSEEK_API_KEY,
-    DEEPSEEK_MODEL,
-)
+from skill.text_models import create_text_client, text_model
 
 def _select_provider() -> str:
-    """选择聊天模型提供方。
-
-    优先级：
-    1) 环境变量 CHAT_PROVIDER=zhizengzeng|deepseek
-    2) 若配置了 ZHIZENGZENG_API_KEY，则默认用 zhizengzeng
-    3) 否则用 deepseek
-    """
-    forced = (os.getenv("CHAT_PROVIDER") or "").strip().lower()
-    if forced in {"zhizengzeng", "deepseek"}:
-        return forced
-    if (ZHIZENGZENG_API_KEY or "").strip():
-        return "zhizengzeng"
-    return "deepseek"
+    return "configured"
 
 
 def _create_client_and_model(provider: str) -> tuple[OpenAI, str]:
-    if provider == "zhizengzeng":
-        if not (ZHIZENGZENG_API_KEY or "").strip():
-            raise RuntimeError("Missing ZHIZENGZENG_API_KEY")
-        return OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL), MODEL_NAME
-
-    # deepseek
-    if not (DEEPSEEK_API_KEY or "").strip():
-        raise RuntimeError("Missing DEEPSEEK_API_KEY")
-    return OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL), DEEPSEEK_MODEL
+    return create_text_client(chat=True, timeout=60), text_model(chat=True)
 
 # 对话历史存储目录
 CHAT_HISTORY_DIR = os.path.join("data", "chat_histories")
@@ -141,13 +115,14 @@ class ChatManager:
                 provider = _select_provider()
                 client, model = _create_client_and_model(provider)
 
-                response = client.chat.completions.create(
+                response = client.responses.create(
                     model=model,
-                    messages=api_messages,
+                    **response_request(api_messages),
                     temperature=0.7,
-                    max_tokens=2000
+                    max_output_tokens=2000,
+                    store=False,
                 )
-                assistant_message = response.choices[0].message.content
+                assistant_message = response_text(response)
 
         except Exception as e:
             provider_hint = f"provider={provider or 'unknown'}, model={model or 'unknown'}"

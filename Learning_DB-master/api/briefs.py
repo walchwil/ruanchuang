@@ -58,9 +58,14 @@ def _daily_brief_from_receipt(receipt, input_hash, db):
 @router.get("/daily-briefs/learning-inputs")
 def learning_inputs(target_date: Optional[date] = None, user_id: int = Query(..., ge=1),
     after_id: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100),
-    include_body: bool = True, db: Session = Depends(get_db)):
+    include_body: bool = True, ids: Optional[str] = None, db: Session = Depends(get_db)):
     """Daily archive day stays fixed; a proven linked card supplies its latest contents."""
     query = db.query(DailyBrief).filter(DailyBrief.user_id == user_id, DailyBrief.id > after_id)
+    if ids is not None:
+        values = ids.split(",")
+        if len(values) > 100 or any(not v.isdecimal() or len(v) > 18 for v in values):
+            raise HTTPException(422, "Invalid brief identities")
+        query = query.filter(DailyBrief.id.in_([int(v) for v in values]))
     if target_date is not None:
         start = datetime.combine(target_date, time.min)
         query = query.filter(DailyBrief.created_at >= start, DailyBrief.created_at < start + timedelta(days=1))

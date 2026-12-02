@@ -22,55 +22,21 @@ if PROJECT_ROOT not in sys.path:
 if "fitz" not in sys.modules:
     sys.modules["fitz"] = types.ModuleType("fitz")
 
-if "openai" not in sys.modules:
-    openai_stub = types.ModuleType("openai")
-
-    class _StubOpenAI:
-        def __init__(self, *args, **kwargs):
-            self.chat = types.SimpleNamespace(
-                completions=types.SimpleNamespace(
-                    create=lambda **kwargs: None
-                )
-            )
-
-    openai_stub.OpenAI = _StubOpenAI
-    sys.modules["openai"] = openai_stub
-
-
+from responses_fixture import response_fixture
 from skill import elite_ideas_extractor as extractor
 
 
-class _FakeMessage:
-    def __init__(self, content: str):
-        self.content = content
-
-
-class _FakeChoice:
-    def __init__(self, content: str):
-        self.message = _FakeMessage(content)
-
-
-class _FakeResponse:
-    def __init__(self, content: str):
-        self.choices = [_FakeChoice(content)]
-
-
-class _FakeCompletions:
+class _FakeResponses:
     def __init__(self, content: str):
         self._content = content
 
     def create(self, **kwargs):
-        return _FakeResponse(self._content)
-
-
-class _FakeChat:
-    def __init__(self, content: str):
-        self.completions = _FakeCompletions(content)
+        return response_fixture(self._content)
 
 
 class _FakeClient:
     def __init__(self, content: str):
-        self.chat = _FakeChat(content)
+        self.responses = _FakeResponses(content)
 
 
 class TestEliteIdeasDbAlignment(unittest.TestCase):

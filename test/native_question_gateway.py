@@ -13,7 +13,7 @@ workflow = sys.argv[2] if len(sys.argv) > 2 else "question"
 resume = "--resume" in sys.argv[3:]
 marker = directory / "native-fixture.json"
 proof = {"version": 1, "workflow": workflow}
-if workflow not in {"question", "pdf", "pdf_dag", "photo", "recommendation", "meeting"} or directory.drive.upper() != "D:" or not directory.is_relative_to((ROOT / "data/test").resolve()):
+if workflow not in {"question", "classroom", "pdf", "pdf_dag", "photo", "recommendation", "meeting"} or directory.drive.upper() != "D:" or not directory.is_relative_to((ROOT / "data/test").resolve()):
     raise RuntimeError("Use a fresh gateway fixture under D: project test storage")
 if resume:
     if not marker.is_file() or json.loads(marker.read_text()) != proof: raise RuntimeError("Cannot resume an unproved native fixture")
@@ -56,10 +56,39 @@ def native_qa(**kwargs):
     qa.answer = answer
     qa.generate_answer = lambda **values: "Verified classroom answer: " + values["query"]
     qa.generate_learning_analysis = lambda **values: "Verified saved learning analysis"
+    qa.generate_learning_episode = lambda inputs: {"summary": "Native offline learning event",
+        "focus": "Native classroom question", "claims": [], "explanation_attempts": [], "unresolved_items": []}
+    if workflow == "classroom":
+        from types import SimpleNamespace
+        from responses_fixture import response_fixture
+        def create(**values):
+            messages = values["input"]
+            count = sum(message.get("type") == "function_call_output" for message in messages)
+            def tool(name, args):
+                return SimpleNamespace(id=f"native-{count}", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+            tools = []
+            if count == 0:
+                tools = [tool("recall_learning_memory", {"query": "贝叶斯", "kinds": ["elite"]})]
+            elif count == 1:
+                tools = [tool("search_web", {"query": "贝叶斯定理", "reason": "missing_evidence"})]
+            else:
+                recall = json.loads(next(message["output"] for message in messages if message.get("type") == "function_call_output"))
+                source = recall["items"][0]["source_id"]
+                text = "Verified callback answer: " + source
+                if values.get("text"):
+                    text = json.dumps({"answer": text, "teaching_action": "explain", "recap": {"summary": "Native classroom knowledge connection: prior to posterior",
+                        "source_ids": [source]}}, ensure_ascii=False)
+                return response_fixture(text)
+            return response_fixture(calls=tools)
+        qa.llm_client = SimpleNamespace(responses=SimpleNamespace(create=create))
     return qa
 
 
 learning_qa.create_qa_system = native_qa
+if workflow == "classroom":
+    import run.services.classroom_agent as classroom_runtime
+    classroom_runtime.search_public_web = lambda args: {"items": [{"source_id": "https://example.org/bayes", "url": "https://example.org/bayes",
+        "title": "Native public search fixture", "text": "Bayes combines prior and likelihood."}], "unavailable": []}
 knowledge.PDF_WORKFLOW_VERSION = 1 if workflow == "pdf_dag" else 0
 app.include_router(knowledge.router)
 

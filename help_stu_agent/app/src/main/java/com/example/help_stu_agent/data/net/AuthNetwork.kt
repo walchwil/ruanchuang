@@ -23,10 +23,10 @@ data class RegisterRequest(
 )
 // 2. 定义 API 接口
 interface ApiService {
-    @POST("/api/v1/login")
+    @POST("api/v1/login")
     suspend fun login(@Body request: AuthRequest): Response<AuthResponse>
 
-    @POST("/api/v1/register")
+    @POST("api/v1/register")
     suspend fun register(@Body request: RegisterRequest): Response<AuthResponse>
 }
 

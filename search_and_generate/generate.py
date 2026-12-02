@@ -1,7 +1,9 @@
+from skill.responses_api import response_request, response_text
 try:
-    from .api import get_qwen_client
+    from .api import get_text_client
 except ImportError:  # 兼容：直接运行脚本
-    from api import get_qwen_client
+    from api import get_text_client
+from skill.text_models import text_model
 
 import json
 import re
@@ -14,7 +16,7 @@ def extract_keywords_from_report(report_text):
     if not report_text:
         return []
 
-    client = get_qwen_client()
+    client = get_text_client()
     if not client:
         return []
 
@@ -30,16 +32,17 @@ def extract_keywords_from_report(report_text):
 
 输出："""
     try:
-        response = client.chat.completions.create(
-            model="qwen-plus",
-            messages=[
+        response = client.responses.create(
+            model=text_model(),
+            **response_request([
                 {"role": "system", "content": "你是技术关键词提取助手。"},
                 {"role": "user", "content": prompt},
-            ],
+            ]),
             temperature=0.3,
-            max_tokens=200,
+            max_output_tokens=200,
+            store=False,
         )
-        text = (response.choices[0].message.content or "").strip()
+        text = (response_text(response) or "").strip()
         try:
             keywords = json.loads(text)
         except json.JSONDecodeError:
@@ -73,14 +76,14 @@ def fetch_page_content(url, timeout=10):
 
 
 def generate_expansion(concept, search_results=None):
-    """生成函数：使用Qwen模型进行扩写"""
+    """使用项目配置的文本模型进行扩写。"""
     if not concept:
         return "未提供课内概念，无法进行扩写。"
     
     
-    print(f"📝 [生成] 正在使用Qwen模型生成扩写内容...")
+    print("📝 [生成] 正在生成扩写内容...")
     
-    client = get_qwen_client()
+    client = get_text_client()
     
     sources = []
     if isinstance(search_results, list):
@@ -110,22 +113,23 @@ def generate_expansion(concept, search_results=None):
 请直接输出扩写内容："""
     try:
         if client:
-            resp = client.chat.completions.create(
-                model="qwen-plus",
-                messages=[
+            resp = client.responses.create(
+                model=text_model(),
+                **response_request([
                     {"role": "system", "content": "你是一位专业的教育助手，擅长将知识与现实联系起来。"},
                     {"role": "user", "content": prompt_text}
-                ],
+                ]),
                 temperature=0.7,
-                max_tokens=800
+                max_output_tokens=800,
+                store=False,
             )
-            result_text = (resp.choices[0].message.content or "").strip()
+            result_text = (response_text(resp) or "").strip()
             if not result_text:
                 return "生成结果为空"
-            print("✅ Qwen生成完成")
+            print("✅ 文本生成完成")
             return result_text
         else:
-            return "⚠️ 未找到Qwen API Key（DASHSCOPE_API_KEY），无法生成扩写。"
+            return "⚠️ 文本模型未配置，无法生成扩写。"
             
     except Exception as e:
-        return f"❌ Qwen调用失败: {e}"
+        return f"❌ 文本模型调用失败: {e}"

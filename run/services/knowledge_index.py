@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import logging
 
 from run.services.learning_db import api_base_url, requests_session_for_url
 from run.services.sparky_history import _generation_lock, _archive_lock
@@ -180,7 +181,7 @@ class KnowledgeIndexConsumer:
                     counts["processed"] += 1
                 except Exception as error:
                     counts["failed"] += 1
-                    print("[knowledge_index] retained", identity, type(error).__name__)
+                    logging.getLogger(__name__).exception("Knowledge index job retained: %s", identity)
             # Rotate past invalid sources too; a single bad legacy map cannot starve the rest.
             next_cursor = next_cursor if len(jobs) == limit else (0, 0)
             if audit:

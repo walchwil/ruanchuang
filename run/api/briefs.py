@@ -3,6 +3,9 @@ from fastapi import APIRouter
 from pathlib import Path
 import asyncio
 from fastapi import HTTPException, BackgroundTasks
+from fastapi import Path as PathParam, Query
+import json
+import os
 from fastapi.responses import JSONResponse
 from run.api.gateway_schemas import DailyBriefingRequest, UpdateBriefingRequest, DailyBriefMinimalResponse, SparkLinkBriefRequest
 from run.services.sparky_history import generate_owned_link, try_persist_link_archive
@@ -11,6 +14,61 @@ from skill.sparklink_brief_generator import process_sparklink_brief
 
 router = APIRouter()
 project_root = str(Path(__file__).resolve().parents[2])
+_search_warmup = None
+_nightly_service = None
+_nightly_task = None
+
+
+@router.on_event("startup")
+async def warm_sparky_search():
+    global _search_warmup, _nightly_service, _nightly_task
+    if os.getenv("SPARKY_PREWARM_SEARCH", "1") == "1" and (_search_warmup is None or _search_warmup.done()):
+        from run.services.sparky_search import prewarm_search
+        _search_warmup = asyncio.create_task(asyncio.to_thread(prewarm_search))
+    if (os.getenv("SPARKY_DISCOVERY_ENABLED", "1") == "1" and os.getenv("LEARNING_DB_DISABLE") != "1"
+            and os.getenv("LEARNING_DB_INTERNAL_TOKEN") and (_nightly_task is None or _nightly_task.done())):
+        from run.services.sparky_discovery import NightlySparky, discovery_loop
+        _nightly_service = NightlySparky(project_root)
+        _nightly_task = asyncio.create_task(discovery_loop(_nightly_service))
+
+
+@router.on_event("shutdown")
+async def finish_sparky_warmup():
+    global _nightly_task, _nightly_service, _search_warmup
+    if _nightly_task is not None:
+        _nightly_task.cancel()
+        try: await _nightly_task
+        except asyncio.CancelledError: pass
+        _nightly_task, _nightly_service = None, None
+    if _search_warmup is not None:
+        await _search_warmup
+        _search_warmup = None
+
+
+@router.get("/sparky-search/health")
+async def get_sparky_search_health():
+    from run.services.sparky_search import search_health
+    return search_health()
+
+
+@router.get("/sparky-discovery/health")
+async def get_sparky_discovery_health():
+    return {"enabled": _nightly_service is not None, "hour": int(os.getenv("SPARKY_DISCOVERY_HOUR", "23")),
+        "lookback_days": 5, "status": _nightly_service.status if _nightly_service else None,
+        "disabled_reason": None if _nightly_service else "disabled_or_no_service_credential"}
+
+
+@router.get("/sparky-link-agent/{client_request_id}")
+async def get_sparky_agent_result(client_request_id: str = PathParam(pattern=r"^[A-Za-z0-9_-]{1,64}$"),
+    user_id: int = Query(..., ge=1)):
+    """Owned backend diagnostics; existing Android responses/interactions are unchanged."""
+    path = Path(project_root) / "data/sparky_history" / f"user{user_id}_{client_request_id}.json"
+    if not path.is_file(): raise HTTPException(404, "Sparky result not found")
+    archive = await asyncio.to_thread(lambda: json.loads(path.read_text(encoding="utf-8")))
+    if archive["request"]["user_id"] != user_id or archive["request"]["client_request_id"] != client_request_id:
+        raise HTTPException(404, "Sparky result not found")
+    return {"id": client_request_id, "user_id": user_id, "agent": archive.get("agent"),
+        "legacy": "agent" not in archive}
 
 @router.post("/generate_daily_briefing")
 async def api_generate_daily_briefing(request: DailyBriefingRequest):

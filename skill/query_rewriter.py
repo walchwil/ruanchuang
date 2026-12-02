@@ -2,17 +2,15 @@
 查询重写模块
 使用 DeepSeek API 对用户查询进行语义重写，融合对话历史信息
 """
+from skill.responses_api import response_request, response_text
 
 from openai import OpenAI
 from typing import List, Dict
-from skill.config import DEEPSEEK_BASE_URL, DEEPSEEK_API_KEY, DEEPSEEK_MODEL
+from skill.text_models import create_text_client, text_model
 
 
 # 初始化 DeepSeek 客户端
-client = OpenAI(
-    api_key=DEEPSEEK_API_KEY,
-    base_url=DEEPSEEK_BASE_URL
-)
+client = create_text_client(chat=True, timeout=60)
 
 
 def semantic_rewrite(history: List[Dict[str, str]], current_query: str) -> str:
@@ -58,17 +56,18 @@ def semantic_rewrite(history: List[Dict[str, str]], current_query: str) -> str:
 """
 
     try:
-        response = client.chat.completions.create(
-            model=DEEPSEEK_MODEL,
-            messages=[
+        response = client.responses.create(
+            model=text_model(chat=True),
+            **response_request([
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt}
-            ],
+            ]),
             temperature=0.1,  # 重写任务需要低随机性，确保稳定
-            max_tokens=100    # 输出通常很短
+            max_output_tokens=100,    # 输出通常很短
+            store=False,
         )
         
-        return response.choices[0].message.content.strip()
+        return response_text(response).strip()
     
     except Exception as e:
         # 如果重写失败，返回原始查询

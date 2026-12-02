@@ -7,6 +7,9 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.intOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -39,7 +42,10 @@ data class RagChatRequest(
     val nLearningResults: Int = 3,
     val nQaResults: Int = 5,
     val saveAnalysis: Boolean = true,
-    val deferAnalysis: Boolean = true
+    val deferAnalysis: Boolean = true,
+    val answerMode: String = "fast",
+    val nodeContent: String? = null,
+    val parentTurnId: String? = null
 )
 
 @Serializable
@@ -59,7 +65,9 @@ data class RagChatResponse(
     val requestId: String? = null,
     val receiptId: String? = null,
     val acceptedAt: String? = null,
-    val acknowledgedRequest: RagChatRequest? = null
+    val acknowledgedRequest: RagChatRequest? = null,
+    val answerMode: String = "fast",
+    val briefSaved: Boolean = false
 )
 
 @Serializable
@@ -158,6 +166,14 @@ class RagBackendClient(
      */
     internal suspend fun chatWithRag(reqBody: RagChatRequest): KnowledgeQuestionReply = withContext(Dispatchers.IO) {
         try {
+            if (reqBody.answerMode == "callback") {
+                val health = Request.Builder().url("$baseUrl/knowledge_tree/health").get().build()
+                val supported = http.newCall(health).execute().use { response ->
+                    response.isSuccessful && json.decodeFromString<ApiResponse<JsonObject>>(response.body!!.string())
+                        .data?.get("classroomAgentVersion")?.jsonPrimitive?.intOrNull == 1
+                }
+                if (!supported) return@withContext KnowledgeQuestionReply("服务器暂不支持 callback，本次问题已保留，升级后将继续处理。")
+            }
             val bodyStr = json.encodeToString(reqBody)
 
             val request = Request.Builder()
@@ -187,6 +203,7 @@ class RagBackendClient(
                 val data = parsed.data
                     ?: return@withContext KnowledgeQuestionReply("后端返回成功，但 data 为空。")
 
+                if (data.answerMode != reqBody.answerMode) return@withContext KnowledgeQuestionReply("回答模式未被服务器确认，本次问题已保留。")
                 val display = buildDisplayText(data)
                 return@withContext KnowledgeQuestionReply(display, questionReceipt(reqBody, data,
                     resp.header("X-Knowledge-Question-Version"), resp.header("X-Knowledge-Question-Completed"), display))

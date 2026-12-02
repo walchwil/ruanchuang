@@ -2,6 +2,7 @@
 ChromaDB 上下文压缩模块 v2
 支持对话历史感知的上下文压缩
 """
+from skill.responses_api import response_request, response_text
 import chromadb
 from chromadb.utils import embedding_functions
 from typing import List, Dict, Any, Optional
@@ -11,12 +12,15 @@ import os
 import re
 import hashlib
 import math
+import logging
+import threading
 from pathlib import Path
 
 # Model caches belong with project data (D: on this Windows workstation).
 _model_directory = Path(__file__).resolve().parents[1] / "data" / "models"
 os.environ.setdefault("HF_HOME", str(_model_directory / "huggingface"))
 os.environ.setdefault("TORCH_HOME", str(_model_directory / "torch"))
+os.environ.setdefault("CUDA_CACHE_PATH", str(_model_directory / "cuda-cache"))
 
 # ============ 配置 ============
 EMBEDDING_MODEL = "BAAI/bge-small-zh-v1.5"
@@ -27,6 +31,22 @@ DEFAULT_COLLECTION = "concepts"
 _embedding_function = None
 _chroma_clients: Dict[str, Any] = {}
 _owned_embedding_function = None
+# Transformers model loading uses shared initialization state; serialize cold loads.
+_embedding_init_lock = threading.RLock()
+_chroma_client_lock = threading.Lock()
+
+
+def embedding_device() -> str:
+    Path(os.environ["CUDA_CACHE_PATH"]).mkdir(parents=True, exist_ok=True)
+    import torch
+    device = os.getenv("KNOWLEDGE_TREE_EMBEDDING_DEVICE", "auto").strip().lower()
+    if device == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    if device not in {"cpu", "cuda"}:
+        raise ValueError("KNOWLEDGE_TREE_EMBEDDING_DEVICE must be auto, cuda or cpu")
+    if device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA embedding requested but the GPU runtime is unavailable")
+    return device
 
 
 def owned_collection_name(prefix: str = "owned_knowledge_maps") -> str:
@@ -37,6 +57,11 @@ def owned_collection_name(prefix: str = "owned_knowledge_maps") -> str:
 
 
 def get_owned_embedding_function():
+    with _embedding_init_lock:
+        return _get_owned_embedding_function_locked()
+
+
+def _get_owned_embedding_function_locked():
     global _owned_embedding_function
     if _owned_embedding_function is None:
         if str(os.getenv("KNOWLEDGE_TREE_EMBEDDING_MODE", "")).strip().lower() == "hash":
@@ -44,12 +69,23 @@ def get_owned_embedding_function():
         else:
             # Keep the durable job pending when the configured model is unavailable.
             # Switching vector spaces silently would make subsequent queries incorrect.
-            _owned_embedding_function = embedding_functions.SentenceTransformerEmbeddingFunction(model_name=EMBEDDING_MODEL)
+            try:
+                _owned_embedding_function = embedding_functions.SentenceTransformerEmbeddingFunction(
+                    model_name=EMBEDDING_MODEL, device=embedding_device())
+            except Exception as error:
+                logging.getLogger(__name__).exception("Knowledge semantic encoder initialization failed")
+                # Missing model/runtime is a service failure, not an invalid user question.
+                raise RuntimeError("Knowledge retrieval is not ready; run scripts/setup-knowledge-tree.ps1 on the server") from error
     return _owned_embedding_function
 
 
 def get_embedding_function():
     """获取 embedding 函数（延迟加载）"""
+    with _embedding_init_lock:
+        return _get_embedding_function_locked()
+
+
+def _get_embedding_function_locked():
     global _embedding_function
     if _embedding_function is None:
 
@@ -173,7 +209,8 @@ def get_embedding_function():
             os.environ["HF_HUB_OFFLINE"] = "0"
 
         try:
-            st = embedding_functions.SentenceTransformerEmbeddingFunction(model_name=EMBEDDING_MODEL)
+            st = embedding_functions.SentenceTransformerEmbeddingFunction(
+                model_name=EMBEDDING_MODEL, device=embedding_device())
             _embedding_function = _LazyFallbackEmbeddingFunction(st, hash_fallback)
         except Exception as e:
             print(f"⚠️ SentenceTransformerEmbeddingFunction 初始化失败，将直接使用离线 hash embedding: {e}")
@@ -183,6 +220,11 @@ def get_embedding_function():
 
 def get_chroma_client(path: str = DEFAULT_CHROMA_PATH):
     """获取或创建 ChromaDB 客户端"""
+    with _chroma_client_lock:
+        return _get_chroma_client_locked(path)
+
+
+def _get_chroma_client_locked(path: str):
     host = os.getenv("KNOWLEDGE_TREE_CHROMA_HOST")
     normalized_path = (f"http://{host}:{os.getenv('KNOWLEDGE_TREE_CHROMA_PORT', '8000')}" if host else
         os.path.abspath(os.path.expanduser(str(path or DEFAULT_CHROMA_PATH))))
@@ -355,12 +397,14 @@ class QueryReformulator:
 请直接给出重构后的问题，不要添加解释。"""
 
         try:
-            response = self.llm_client.chat.completions.create(
-                model="qwen-plus",
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=200
+            from skill.text_models import text_model
+            response = self.llm_client.responses.create(
+                model=text_model(chat=True),
+                **response_request([{"role": "user", "content": prompt}]),
+                max_output_tokens=200,
+                store=False,
             )
-            return response.choices[0].message.content.strip()
+            return response_text(response).strip()
         except Exception as e:
             print(f"LLM 重构失败: {e}")
             return query
@@ -639,38 +683,9 @@ class ContextualCompressionSearch:
         documents: List[str],
         top_k: int = 3
     ) -> List[str]:
-        """关键词压缩"""
-        import re
-
-        # 提取关键词
-        keywords = re.findall(r'\w+', query.lower())
-        if not keywords:
-            return documents[:top_k]
-
-        compressed = []
-        for doc in documents:
-            sentences = re.split(r'[。！？\n]', doc)
-            sentences = [s.strip() for s in sentences if s.strip()]
-
-            if not sentences:
-                compressed.append(doc)
-                continue
-
-            # 计算关键词得分
-            scored = []
-            for sentence in sentences:
-                score = sum(1 for kw in keywords if kw in sentence)
-                scored.append((sentence, score))
-
-            scored.sort(key=lambda x: x[1], reverse=True)
-            top_sentences = [s[0] for s in scored[:top_k]]
-
-            if top_sentences:
-                compressed.append('。'.join(top_sentences) + '。')
-            else:
-                compressed.append(doc)
-
-        return compressed[:top_k]
+        """Bound whole evidence blocks; sentence extraction can separate formulas from conditions."""
+        from knowledge_tree.learning_memory import bounded_excerpt
+        return [bounded_excerpt(doc, query, 6000)[0] for doc in documents[:top_k]]
 
     # ============ 对话管理 ============
     def answer_with_context(

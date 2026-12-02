@@ -12,6 +12,7 @@ knowledge_tree_generator.py
   process_pdf_to_knowledge_tree(file_path, filename=None) -> dict   # 从文件路径读取
   process_bytes_to_knowledge_tree(pdf_bytes, filename="")  -> dict  # 直接传入字节（供异步 job 使用）
 """
+from skill.responses_api import response_request, response_text
 
 import os
 import re
@@ -24,13 +25,13 @@ from openai import OpenAI
 from httpx import Timeout
 from pydantic import BaseModel, Field
 
-from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME
+from .text_models import create_text_client, text_model
+MODEL_NAME = text_model()
 
 # -------------------------
 # OpenAI 客户端
 # -------------------------
-client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL,
-                timeout=Timeout(180, connect=10), max_retries=0)
+client = create_text_client()
 
 # -------------------------
 # Pydantic 数据模型（用于校验）
@@ -233,16 +234,17 @@ def _llm_repair_json(bad_obj: Any) -> Dict[str, Any]:
 
 
 def _llm_json_call(system: str, user: str, temperature: float = 0.2) -> str:
-    resp = client.chat.completions.create(
+    resp = client.responses.create(
         model=MODEL_NAME,
-        messages=[
+        **response_request([
             {"role": "system", "content": system},
             {"role": "user", "content": user},
-        ],
+        ]),
         temperature=temperature,
-        response_format={"type": "json_object"},
+        text={'format': {'type': 'json_object'}},
+        store=False,
     )
-    return resp.choices[0].message.content
+    return response_text(resp)
 
 
 # =========================================================

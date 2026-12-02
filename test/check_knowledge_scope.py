@@ -60,6 +60,57 @@ class KnowledgeScopeCheck(unittest.TestCase):
             def delete(self, url, **kwargs): return self.request("DELETE", url, **kwargs)
         return Transport()
 
+    def test_missing_semantic_runtime_is_service_failure_and_never_hash_fallback(self):
+        from knowledge_tree import chroma_search as module
+        with patch.dict(os.environ, {"KNOWLEDGE_TREE_EMBEDDING_MODE": "semantic"}), \
+                patch.object(module, "_owned_embedding_function", None), \
+                patch.object(module.embedding_functions, "SentenceTransformerEmbeddingFunction", side_effect=ValueError("missing fixture package")):
+            with self.assertRaisesRegex(RuntimeError, "Knowledge retrieval is not ready"):
+                module.get_owned_embedding_function()
+            self.assertIsNone(module._owned_embedding_function)
+
+    def test_embedding_device_prefers_gpu_and_explicit_cuda_never_uses_cpu(self):
+        import torch
+        from knowledge_tree.chroma_search import embedding_device
+        with patch.dict(os.environ, {"KNOWLEDGE_TREE_EMBEDDING_DEVICE": "auto"}), \
+                patch.object(torch.cuda, "is_available", return_value=True):
+            self.assertEqual(embedding_device(), "cuda")
+        with patch.dict(os.environ, {"KNOWLEDGE_TREE_EMBEDDING_DEVICE": "auto"}), \
+                patch.object(torch.cuda, "is_available", return_value=False):
+            self.assertEqual(embedding_device(), "cpu")
+        with patch.dict(os.environ, {"KNOWLEDGE_TREE_EMBEDDING_DEVICE": "cuda"}), \
+                patch.object(torch.cuda, "is_available", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "GPU runtime is unavailable"):
+                embedding_device()
+
+    def test_concurrent_cold_requests_share_one_encoder_with_qa_and_index(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+        from knowledge_tree import chroma_search as module
+        from learning_qa import get_owned_embedding_function as qa_encoder
+        self.assertIs(qa_encoder, module.get_owned_embedding_function)
+        encoder = object()
+        def slow_load(**kwargs):
+            time.sleep(0.05)
+            return encoder
+        with patch.dict(os.environ, {"KNOWLEDGE_TREE_EMBEDDING_MODE": "semantic"}), \
+                patch.object(module, "_owned_embedding_function", None), \
+                patch.object(module, "embedding_device", return_value="cuda"), \
+                patch.object(module.embedding_functions, "SentenceTransformerEmbeddingFunction", side_effect=slow_load) as factory:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(lambda _: module.get_owned_embedding_function(), range(4)))
+            self.assertTrue(all(result is encoder for result in results))
+            factory.assert_called_once_with(model_name=module.EMBEDDING_MODEL, device="cuda")
+        def slow_client(**kwargs):
+            time.sleep(0.05)
+            return encoder
+        with patch.object(module, "_chroma_clients", {}), \
+                patch.object(module.chromadb, "PersistentClient", side_effect=slow_client) as client_factory:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                clients = list(pool.map(lambda _: module.get_chroma_client(str(ROOT / "chroma_db")), range(4)))
+            self.assertTrue(all(client is encoder for client in clients))
+            client_factory.assert_called_once()
+
     def test_persisted_session_scope_unknown_ownership_and_legacy_restoration(self):
         from run.services import knowledge_trajectory as trajectory
         legacy = {"session_id": "legacy", "user_id": 1, "tree_id": "root", "query": "earlier", "answer": "answer"}
@@ -102,7 +153,7 @@ class KnowledgeScopeCheck(unittest.TestCase):
 
     def test_real_scoped_vector_and_exact_node_queries_never_broaden(self):
         from learning_qa import LearningQASystem
-        from chroma_search import ContextualCompressionSearch
+        from knowledge_tree.chroma_search import ContextualCompressionSearch
         folder = str(Path(self.files.name) / "vectors")
         with patch.object(LearningQASystem, "_init_llm_client"):
             qa = LearningQASystem(chroma_path=folder, owned=True)
@@ -141,7 +192,7 @@ class KnowledgeScopeCheck(unittest.TestCase):
         app = FastAPI()
         namespace = dict(app=app, router=app, Optional=Optional, BaseModel=BaseModel, Field=Field, Dict=Dict,
             List=List, Any=Any, HTTPException=HTTPException, BackgroundTasks=BackgroundTasks, Response=Response, asyncio=asyncio, datetime=datetime,
-            QUESTION_JOBS=KnowledgeQuestionStore(Path(self.files.name) / "routes-questions"), QuestionCleared=QuestionCleared,
+            QUESTION_JOBS=KnowledgeQuestionStore(Path(self.files.name) / self._testMethodName / "routes-questions"), QuestionCleared=QuestionCleared,
             QuestionAnswerPending=QuestionAnswerPending, _question_time=_time,
             _KT_SESSION_LOCK=threading.Lock(), _KT_QA_SESSIONS=OrderedDict(), os=os,
             _load_recent_knowledge_questions=lambda *args, **kwargs: [],
@@ -160,7 +211,7 @@ class KnowledgeScopeCheck(unittest.TestCase):
         exec(compile(ast.Module(body=[node for node in source.body if getattr(node, "name", None) in names], type_ignores=[]), str(ROOT / "run/server.py"), "exec"), namespace)
         def create(**kwargs):
             with patch.object(LearningQASystem, "_init_llm_client"):
-                qa = LearningQASystem(chroma_path=str(Path(self.files.name) / "routes"), owned=kwargs["owned"])
+                qa = LearningQASystem(chroma_path=str(Path(self.files.name) / self._testMethodName / "routes"), owned=kwargs["owned"])
             qa.generate_answer = lambda **kwargs: "route answer"
             return qa
         import learning_qa
@@ -168,8 +219,8 @@ class KnowledgeScopeCheck(unittest.TestCase):
         self.factory.start()
         self.addCleanup(self.factory.stop)
         from run.services import knowledge_questions, knowledge_trajectory
-        from run.services import question_history, question_scopes
-        for module in (knowledge_questions, knowledge_trajectory, question_history, question_scopes):
+        from run.services import question_history, question_scopes, learning_db, classroom_personalization
+        for module in (knowledge_questions, knowledge_trajectory, question_history, question_scopes, learning_db, classroom_personalization):
             transport = patch.object(module, "requests_session_for_url", self.gateway_transport)
             transport.start()
             self.addCleanup(transport.stop)
@@ -200,7 +251,8 @@ class KnowledgeScopeCheck(unittest.TestCase):
         local_id = "scope-route-local"
         local_session = f"tree_chat_{local_id}_1"
         uploaded = self.client.post("/api/v1/knowledge-maps", json={"user_id": 1,
-            "client_request_id": hashlib.sha256(local_id.encode()).hexdigest(), "map_json": {"id": "root"}})
+            "client_request_id": hashlib.sha256(local_id.encode()).hexdigest(), "map_json": {"id": "root",
+                "title": "课堂", "children": [{"id": "node", "title": "当前概念", "content": "课程说明"}]}})
         self.assertEqual(uploaded.status_code, 200, uploaded.text)
         map_id = uploaded.json()["id"]
         raw = {"sessionId": local_session, "query": "original before new identity", "userId": 1, "treeId": "root",

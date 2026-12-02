@@ -14,6 +14,7 @@
 """
 
 from __future__ import annotations
+from skill.responses_api import response_request, response_text
 
 import json
 import os
@@ -145,53 +146,27 @@ def _truncate_chars(text: str, max_chars: int) -> str:
     return t[: max_chars - 1] + "…"
 
 
-def _select_summary_provider() -> str:
-    forced = (os.getenv("CHAT_SUMMARY_PROVIDER") or "").strip().lower()
-    if forced in {"zhizengzeng", "deepseek"}:
-        return forced
-    forced_chat = (os.getenv("CHAT_PROVIDER") or "").strip().lower()
-    if forced_chat in {"zhizengzeng", "deepseek"}:
-        return forced_chat
-    return "zhizengzeng"
-
-
 def _llm_summarize(prompt: str, *, max_tokens: int) -> str:
     """调用 LLM 生成摘要（OpenAI SDK 兼容）。不可用时抛异常，由上层降级。"""
-    from openai import OpenAI  # 延迟导入，避免环境缺包导致模块 import 失败
-    from skill.config import (
-        ZHIZENGZENG_BASE_URL,
-        ZHIZENGZENG_API_KEY,
-        MODEL_NAME,
-        DEEPSEEK_BASE_URL,
-        DEEPSEEK_API_KEY,
-        DEEPSEEK_MODEL,
-    )
+    from skill.text_models import create_text_client, text_model
 
     if os.getenv("CHAT_MEMORY_DISABLE_LLM") == "1":
         raise RuntimeError("LLM disabled by CHAT_MEMORY_DISABLE_LLM=1")
 
-    provider = _select_summary_provider()
-    if provider == "deepseek":
-        if not (DEEPSEEK_API_KEY or "").strip():
-            raise RuntimeError("Missing DEEPSEEK_API_KEY")
-        client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url=DEEPSEEK_BASE_URL)
-        model = DEEPSEEK_MODEL
-    else:
-        if not (ZHIZENGZENG_API_KEY or "").strip():
-            raise RuntimeError("Missing ZHIZENGZENG_API_KEY")
-        client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL)
-        model = MODEL_NAME
+    client = create_text_client(chat=True, timeout=60)
+    model = text_model(chat=True)
 
-    resp = client.chat.completions.create(
+    resp = client.responses.create(
         model=model,
-        messages=[
+        **response_request([
             {"role": "system", "content": "你是一个擅长中文摘要的助手。"},
             {"role": "user", "content": prompt},
-        ],
+        ]),
         temperature=0.2,
-        max_tokens=max_tokens,
+        max_output_tokens=max_tokens,
+        store=False,
     )
-    return (resp.choices[0].message.content or "").strip()
+    return (response_text(resp) or "").strip()
 
 
 def summarize_exchange_250(user_message: str, assistant_message: str) -> str:

@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from skill.responses_api import response_request, response_text
 
 from skill.config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME
 
@@ -280,16 +281,17 @@ def generate_sparklink_association(
         from openai import OpenAI
 
         client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL)
-        response = client.chat.completions.create(
-            model=MODEL_NAME,
-            messages=[
+        response = client.responses.create(
+                       model=MODEL_NAME,
+                       **response_request([
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.3,
-        )
-        merged = json.loads(response.choices[0].message.content)
+            ]),
+                       text={"format": {"type": "json_object"}},
+                       temperature=0.3,
+                       store=False,
+                   )
+        merged = json.loads(response_text(response))
 
     _validate_result_schema(merged)
 

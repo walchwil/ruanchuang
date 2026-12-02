@@ -1,8 +1,9 @@
 # ChromaDB 上下文压缩模块依赖
 chromadb==1.5.9
-sentence-transformers
+sentence-transformers==5.1.2
+torch==2.8.0
 fastapi>=0.100.0
 uvicorn>=0.23.0
 pydantic>=2.0.0
-openai
+openai==3.28.0
 python-dotenv

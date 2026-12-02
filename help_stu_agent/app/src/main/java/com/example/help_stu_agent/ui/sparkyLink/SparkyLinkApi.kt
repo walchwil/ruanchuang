@@ -5,7 +5,7 @@ import retrofit2.http.POST
 
 interface SparkyLinkApi {
 
-    @POST("/generate_sparklink_brief")
+    @POST("generate_sparklink_brief")
     suspend fun generateSparkLinkBrief(
         @Body request: SparkLinkBriefRequest
     ): SparkLinkBriefResponse

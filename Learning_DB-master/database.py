@@ -54,6 +54,20 @@ class UserInformation(Base):
     knowledge_maps = relationship("KnowledgeMap", back_populates="user")
     map_interaction_logs = relationship("MapInteractionLog", back_populates="user")
     map_cognitive_snapshots = relationship("MapCognitiveSnapshot", back_populates="user")
+    classroom_preference_profile = relationship(
+        "ClassroomPreferenceProfile", back_populates="user", uselist=False, cascade="all, delete-orphan"
+    )
+
+
+class ClassroomPreferenceProfile(Base):
+    """Explicit, editable classroom style; inferred learning evidence is separate."""
+    __tablename__ = "classroom_preference_profiles"
+
+    user_id = Column(Integer, ForeignKey("user_information.id"), primary_key=True)
+    revision = Column(Integer, nullable=False)
+    preferences = Column(JSON, nullable=False)
+    updated_at = Column(DateTime, nullable=False)
+    user = relationship("UserInformation", back_populates="classroom_preference_profile")
 
 # 源文档表
 class SourceDocument(Base):
@@ -451,6 +465,43 @@ class SparkyLinkSnapshot(Base):
     created_at = Column(DateTime, nullable=False)
 
 
+class SparkyDiscoveryCache(Base):
+    """Approved reusable associations, separate from user-facing immutable history."""
+    __tablename__ = "sparky_discovery_cache"
+    id = Column(String(64), primary_key=True)
+    user_id = Column(Integer, ForeignKey("user_information.id"), nullable=False)
+    external_date = Column(Date, nullable=False)
+    screenshot_fingerprint = Column(String(64), nullable=False)
+    pipeline_revision = Column(String(64), nullable=False)
+    association = Column(JSON, nullable=False)
+    assessment = Column(JSON, nullable=False)
+    anchors = Column(JSON, nullable=False)
+    sources = Column(JSON, nullable=False)
+    created_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    __table_args__ = (Index("ix_sparky_cache_lookup", "user_id", "external_date", "screenshot_fingerprint", "pipeline_revision"),)
+
+
+class SparkyDiscoveryJob(Base):
+    """SQL leases fence concurrent nightly workers; completed jobs are durable receipts."""
+    __tablename__ = "sparky_discovery_jobs"
+    id = Column(String(64), primary_key=True)
+    user_id = Column(Integer, ForeignKey("user_information.id"), nullable=False)
+    external_date = Column(Date, nullable=False)
+    scheduled_date = Column(Date, nullable=False)
+    pipeline_revision = Column(String(64), nullable=False)
+    status = Column(String(16), nullable=False, default="pending")
+    attempts = Column(Integer, nullable=False, default=0)
+    lease_token = Column(String(64), nullable=True)
+    lease_until = Column(DateTime, nullable=True)
+    next_attempt_at = Column(DateTime, nullable=False)
+    input_signature = Column(String(64), nullable=True)
+    result = Column(JSON, nullable=True)
+    updated_at = Column(DateTime, nullable=False)
+    __table_args__ = (Index("ix_sparky_jobs_due", "status", "next_attempt_at", "lease_until"),
+        Index("ix_sparky_jobs_owner_day", "user_id", "external_date", "scheduled_date"))
+
+
 class KnowledgeCardSnapshot(Base):
     """Exact mobile card snapshots; multiple cards on the same day keep separate identities."""
 
@@ -469,6 +520,20 @@ class KnowledgeCardSnapshot(Base):
     header_subtitle = Column(Text, nullable=True)
     footer_quote = Column(Text, nullable=True)
     server_revision = Column(String(64), nullable=True)
+
+
+class ClassroomBriefEntry(Base):
+    """Additive callback notes; retain receipts when a recap card is deleted."""
+    __tablename__ = "classroom_brief_entries"
+    user_id = Column(Integer, ForeignKey("user_information.id"), primary_key=True)
+    request_id = Column(String(64), primary_key=True)
+    input_sha256 = Column(String(64), nullable=False)
+    card_id = Column(String(64), nullable=False)
+    target_date = Column(Date, nullable=False)
+    summary = Column(Text, nullable=False)
+    sources = Column(JSON, nullable=False)
+    created_at = Column(DateTime, nullable=False)
+    __table_args__ = (Index("idx_classroom_entries_owner_day", "user_id", "target_date"),)
 
 
 class KnowledgeCardReflectionReceipt(Base):

@@ -9,9 +9,9 @@ from typing import Any, Iterable, Mapping, Sequence
 
 def recall_at_k(retrieved_ids: Sequence[str], relevant_ids: Iterable[str], k: int) -> float:
     relevant = {str(item) for item in relevant_ids}
-    if not relevant:
+    if not relevant or k <= 0:
         return 0.0
-    return 1.0 if relevant.intersection(str(item) for item in retrieved_ids[: max(1, k)]) else 0.0
+    return len(relevant.intersection(str(item) for item in retrieved_ids[:k])) / len(relevant)
 
 
 def reciprocal_rank(retrieved_ids: Sequence[str], relevant_ids: Iterable[str]) -> float:

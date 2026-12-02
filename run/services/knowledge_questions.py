@@ -91,6 +91,10 @@ class KnowledgeQuestionStore:
         client_id = request.pop("client_request_id", None) or uuid.uuid4().hex
         request.pop("include_history", None)
         request.pop("debug", None)
+        # Default new fields must not change durable identities of older pending questions.
+        if request.get("answer_mode") == "fast": request.pop("answer_mode")
+        if request.get("node_content") is None: request.pop("node_content", None)
+        if request.get("parent_turn_id") is None: request.pop("parent_turn_id", None)
         request["query"] = str(request.get("query") or "").strip()
         if not request["query"] or not request.get("session_id") or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", client_id):
             raise ValueError("Invalid question request")
@@ -253,7 +257,11 @@ class KnowledgeQuestionStore:
         entries = sorted(recent.values(), key=lambda entry: (_time(entry["accepted_at"]), entry["identity"]))[-50:]
         _atomic_write_json(str(self._pending_path(identity, "delivery_pending")),
             {"version": 1, "identity": identity, "input_sha256": job["input_sha256"]})
-        if job["request"].get("save_analysis", True) and job["request"].get("defer_analysis", True):
+        result = self.result(identity)
+        if result.get("classroom_recap") is not None:
+            _atomic_write_json(str(self._pending_path(identity, "brief_pending")),
+                {"version": 1, "identity": identity, "input_sha256": job["input_sha256"]})
+        if job["request"].get("save_analysis", True) and (job["request"].get("defer_analysis", True) or result.get("inline_learning_episode")):
             _atomic_write_json(str(self._pending_path(identity, "analysis_pending")),
                 {"version": 1, "identity": identity, "input_sha256": job["input_sha256"]})
         _atomic_write_json(str(gate), {**state, "version": 1, "scope": self.scope(job["request"]), "recent": entries})
@@ -318,7 +326,7 @@ class KnowledgeQuestionStore:
         result = self.result(identity)
         if result is None:
             try:
-                result = answer({**job["request"], "_accepted_at": job["accepted_at"]})
+                result = answer({**job["request"], "_accepted_at": job["accepted_at"], "_job_id": identity})
             except Exception as error:
                 _atomic_write_json(str(path / "attempt.json"), {"version": 1, "input_sha256": job["input_sha256"],
                     "attempted_at": datetime.now(timezone.utc).isoformat(), "error_type": type(error).__name__})
@@ -396,6 +404,103 @@ class KnowledgeQuestionStore:
             print("[knowledge_questions] retained", identity, type(error).__name__)
             return False
 
+    def brief_status(self, identity):
+        path, job = self._read(identity)
+        result = self.result(identity)
+        if result is None: return "not_ready"
+        receipt_path = path / "brief_receipt.json"
+        if receipt_path.exists():
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            if (receipt.get("version") != 1 or receipt.get("identity") != identity
+                    or receipt.get("input_sha256") != job["input_sha256"] or receipt.get("result_sha256") != _hash(result)
+                    or receipt.get("status") not in ("saved", "deleted")):
+                raise ValueError("Invalid classroom recap receipt; retained")
+            if receipt["status"] == "saved" and (not isinstance(receipt.get("card_id"), str) or not receipt["card_id"]):
+                raise ValueError("Invalid classroom recap card receipt; retained")
+            return receipt["status"]
+        if result.get("brief_saved"): return "saved"  # Proven v1 tool result; do not append a second note.
+        if result.get("recap_decision") == "rejected": return "rejected"
+        return "pending" if result.get("classroom_recap") is not None else "not_requested"
+
+    def deliver_brief(self, identity):
+        """Deliver a validated callback recap without creating a QA session or calling a model."""
+        path, job = self._read(identity)
+        receipt_path = path / "brief_receipt.json"
+        # Separate from the classroom generation lock: a SQL outage must not block the next answer.
+        with _generation_lock(str(receipt_path)), _archive_lock(receipt_path):
+            result = self.result(identity)
+            status = self.brief_status(identity)
+            if status in ("saved", "deleted", "not_requested", "rejected"):
+                self._pending_path(identity, "brief_pending").unlink(missing_ok=True)
+                return status in ("saved", "not_requested")
+            if result is None or os.getenv("LEARNING_DB_DISABLE") == "1": return False
+            from run.services.classroom_agent import AppendArgs, append_daily_brief
+            recap = result["classroom_recap"]
+            if job["request"].get("answer_mode") != "callback" or type(job["request"].get("user_id")) is not int:
+                raise ValueError("Classroom recap requires an owned callback question")
+            sources = recap["sources"]
+            known = {source["source_id"]: source for source in result.get("memory_sources", [])}
+            args = AppendArgs(summary=recap["summary"], source_ids=[source["source_id"] for source in sources])
+            if any(known.get(source["source_id"]) != source for source in sources):
+                raise ValueError("Classroom recap contains an unproven source")
+            receipt = {"version": 1, "identity": identity, "input_sha256": job["input_sha256"],
+                "result_sha256": _hash(result)}
+            try:
+                saved = append_daily_brief(job["request"]["user_id"], identity, job["accepted_at"], args, sources)
+                receipt.update(status="saved", card_id=saved["card_id"])
+            except Exception as error:
+                # A trusted 410 is terminal. Never recreate a user-deleted recap on retry.
+                if getattr(getattr(error, "response", None), "status_code", None) != 410: raise
+                receipt["status"] = "deleted"
+            _atomic_write_json(str(receipt_path), receipt)
+            self._pending_path(identity, "brief_pending").unlink(missing_ok=True)
+            return receipt["status"] == "saved"
+
+    def try_deliver_brief(self, identity):
+        try: return self.deliver_brief(identity)
+        except QuestionCleared:
+            self._pending_path(identity, "brief_pending").unlink(missing_ok=True)
+            return False
+        except Exception as error:
+            print("[knowledge_questions] recap retained", identity, type(error).__name__)
+            return False
+
+    def status(self, session_id, user_id, tree_id, map_id, client_request_id):
+        scope = {"session_id": session_id, "user_id": user_id, "tree_id": tree_id, "map_id": map_id}
+        identity = _hash(scope) + "." + _hash([scope, client_request_id])
+        path, job = self._read(identity)
+        self._check_clear(job)
+        result = self.result(identity)
+        return {**self.acknowledgement(identity), "answerStatus": "saved" if result is not None else "pending",
+            "answer": result["answer"] if result is not None else None, "briefStatus": self.brief_status(identity),
+            "answerMode": job["request"].get("answer_mode", "fast"),
+            "runtime": (result or {}).get("runtime", "rag"), "learningMemory": (result or {}).get("learning_memory"),
+            "analysisStatus": self.analysis_status(identity)}
+
+    def analysis_status(self, identity):
+        path, job = self._read(identity)
+        result = self.result(identity)
+        if not job["request"].get("save_analysis", True): return "not_requested"
+        receipt_path, checkpoint_path = path / "analysis_receipt.json", path / "analysis.json"
+        if receipt_path.exists():
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            expected = {"version": 1, "identity": identity, "input_sha256": job["input_sha256"],
+                "analysis_id": "kt_analysis_" + _hash(identity)}
+            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            if receipt != expected or checkpoint.get("result_sha256") != _hash(result):
+                raise ValueError("Learning analysis receipt damaged; retained")
+            if checkpoint.get("version") == 2:
+                from knowledge_tree.learning_memory import validate_episode, episode_text
+                inputs = result.get("analysis_inputs") or {}
+                validate_episode(checkpoint["episode"], inputs.get("evidence", []), inputs.get("previous_claim_refs", []))
+                if checkpoint.get("episode_sha256") != _hash(checkpoint["episode"]) or checkpoint.get("analysis") != episode_text(checkpoint["episode"]):
+                    raise ValueError("Learning analysis content damaged; retained")
+            elif checkpoint.get("version") != 1 or not isinstance(checkpoint.get("analysis"), str):
+                raise ValueError("Invalid learning analysis checkpoint")
+            return "completed"
+        if result and result.get("analysis_id") and not job["request"].get("defer_analysis", True): return "completed"
+        return "pending"
+
     def _analysis_metadata(self, job):
         from run.services.question_scopes import scope_snapshot
         request = job["request"]
@@ -410,7 +515,8 @@ class KnowledgeQuestionStore:
 
     def analyze(self, identity, generate, save):
         path, job = self._read(identity)
-        if not job["request"].get("save_analysis", True) or not job["request"].get("defer_analysis", True): return None
+        if not job["request"].get("save_analysis", True): return None
+        if not job["request"].get("defer_analysis", True) and not (self.result(identity) or {}).get("inline_learning_episode"): return None
         analysis_path = path / "analysis.json"
         # Optional cloud analysis must not hold the classroom lock or delay the next answer.
         with _generation_lock(str(analysis_path)), _archive_lock(analysis_path):
@@ -427,20 +533,57 @@ class KnowledgeQuestionStore:
 
             if analysis_path.exists():
                 checkpoint = json.loads(analysis_path.read_text(encoding="utf-8"))
-                if checkpoint.get("version") != 1 or checkpoint.get("result_sha256") != _hash(result) or not isinstance(checkpoint.get("analysis"), str):
+                if checkpoint.get("version") not in (1, 2) or checkpoint.get("result_sha256") != _hash(result) or not isinstance(checkpoint.get("analysis"), str):
                     raise ValueError("Invalid analysis checkpoint; retained")
+                if checkpoint.get("version") == 2:
+                    from knowledge_tree.learning_memory import validate_episode
+                    inputs = result.get("analysis_inputs") or {}
+                    validate_episode(checkpoint["episode"], inputs.get("evidence", []), inputs.get("previous_claim_refs", []))
+                    if checkpoint.get("episode_sha256") != _hash(checkpoint["episode"]):
+                        raise ValueError("Learning episode checkpoint damaged; retained")
                 analysis = checkpoint["analysis"]
             else:
                 if json.loads((path / "result.json").read_text(encoding="utf-8")).get("origin") == "sql":
                     raise RuntimeError("SQL-only answer lacks original analysis inputs; retained")
-                analysis = generate(result)
-                if not isinstance(analysis, str) or not analysis.strip() or analysis.startswith(("生成学习分析失败", "LLM 客户端未初始化")):
-                    raise RuntimeError("Optional analysis unavailable; retained")
-                _atomic_write_json(str(analysis_path), {"version": 1, "result_sha256": _hash(result), "analysis": analysis})
+                attempt_path = path / "analysis_attempt.json"
+                attempt = json.loads(attempt_path.read_text(encoding="utf-8")) if attempt_path.exists() else {}
+                if attempt.get("retry_after") and datetime.now(timezone.utc) < _time(attempt["retry_after"]):
+                    raise RuntimeError("Background analysis retry is backing off")
+                try:
+                    generated = generate(result)
+                    episode = None
+                    if isinstance(generated, dict):
+                        from knowledge_tree.learning_memory import validate_episode, episode_text
+                        inputs = result.get("analysis_inputs") or {}
+                        episode = validate_episode(generated, inputs.get("evidence", []), inputs.get("previous_claim_refs", []))
+                        analysis = episode_text(episode)
+                    else:
+                        analysis = generated
+                    if not isinstance(analysis, str) or not analysis.strip() or analysis.startswith(("生成学习分析失败", "LLM 客户端未初始化")):
+                        raise RuntimeError("Optional analysis unavailable; retained")
+                except Exception as error:
+                    count = int(attempt.get("attempts", 0)) + 1
+                    _atomic_write_json(str(attempt_path), {"version": 1, "result_sha256": _hash(result),
+                        "attempts": count, "error_type": type(error).__name__,
+                        "retry_after": (datetime.now(timezone.utc) + timedelta(seconds=min(3600, 30 * 2 ** min(count, 7)))).isoformat()})
+                    raise
+                checkpoint = {"version": 1, "result_sha256": _hash(result), "analysis": analysis}
+                if episode is not None:
+                    inputs = result["analysis_inputs"]
+                    checkpoint.update(version=2, episode=episode, episode_sha256=_hash(episode),
+                        covered_turn_refs=[row["turn_ref"] for row in inputs["evidence"]],
+                        tree_revision=inputs.get("tree_revision"), extractor_version="learning-episode-v1")
+                _atomic_write_json(str(analysis_path), checkpoint)
+                attempt_path.unlink(missing_ok=True)
             gate = self._session_path(job["request"])
             metadata = self._analysis_metadata(job)
             with _generation_lock(str(gate)), _archive_lock(gate):
                 self._check_clear(job)
+                if checkpoint.get("version") == 2:
+                    from run.services.learning_episode_store import index_episode
+                    index_episode(self, identity, job, checkpoint)
+                    metadata.update(episodeVersion=2, jobIdentity=identity,
+                        treeRevision=checkpoint.get("tree_revision") or "unlinked")
                 saved = save(query=result["query"], learning_analysis=analysis, doc_id=analysis_id,
                     metadata=metadata)
                 if saved != analysis_id: raise ValueError("Analysis index did not acknowledge stable identity")
@@ -464,11 +607,22 @@ class KnowledgeQuestionStore:
                 with _generation_lock(str(checkpoint_path)), _archive_lock(checkpoint_path):
                     result = self.result(identity)
                     checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-                    if result is None or checkpoint.get("version") != 1 or checkpoint.get("result_sha256") != _hash(result) or not isinstance(checkpoint.get("analysis"), str):
+                    if result is None or checkpoint.get("version") not in (1, 2) or checkpoint.get("result_sha256") != _hash(result) or not isinstance(checkpoint.get("analysis"), str):
                         raise ValueError("Invalid analysis source; retained")
+                    if checkpoint.get("version") == 2:
+                        from knowledge_tree.learning_memory import validate_episode
+                        inputs = result.get("analysis_inputs") or {}
+                        validate_episode(checkpoint["episode"], inputs.get("evidence", []), inputs.get("previous_claim_refs", []))
+                        if checkpoint.get("episode_sha256") != _hash(checkpoint["episode"]):
+                            raise ValueError("Learning episode checkpoint damaged; retained")
+                        from run.services.learning_episode_store import index_episode
+                        index_episode(self, identity, job, checkpoint)
                     qa = qa_for_scope(request)
                     analysis_id = "kt_analysis_" + _hash(identity)
                     metadata = self._analysis_metadata(job)
+                    if checkpoint.get("version") == 2:
+                        metadata.update(episodeVersion=2, jobIdentity=identity,
+                            treeRevision=checkpoint.get("tree_revision") or "unlinked")
                     current = qa.learning_search.collection.get(ids=[analysis_id], include=["documents", "metadatas"])
                     if current["ids"] and current["documents"][0] == checkpoint["analysis"] and all(current["metadatas"][0].get(k) == v for k, v in metadata.items()):
                         continue
@@ -497,6 +651,42 @@ class KnowledgeQuestionStore:
         rows = [row for row in rows if not cutoff or _time(row["created_at"]) > _time(cutoff)]
         return sorted(rows, key=lambda row: (_time(row["created_at"]), row.get("client_request_id", "")))[-limit:], cutoff
 
+    def parent_question(self, request, parent_turn_id, *, before):
+        """Resolve an explicit client request directly, independent of the recent-history window."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", parent_turn_id or ""): return None
+        from run.services.question_scopes import scope_snapshot
+        snapshot = scope_snapshot(self, self.scope(request))
+        for scope in snapshot["scopes"]:
+            identity = _hash(scope) + "." + _hash([scope, parent_turn_id])
+            try:
+                _, job = self._read(identity)
+                if _time(job["accepted_at"]) >= _time(before): continue
+                if snapshot.get("cleared_before") and _time(job["accepted_at"]) <= _time(snapshot["cleared_before"]): continue
+                row = self._trajectory_question(identity, job, include_pending=True)
+                if row is not None: return row
+            except (FileNotFoundError, QuestionCleared):
+                continue
+        return None
+
+    def _trajectory_question(self, identity, job, *, include_pending):
+        row = self.question(identity)
+        if row is None and include_pending:
+            request = job["request"]
+            row = {**self.scope(request), "query": request["query"], "answer": None,
+                "node_id": request.get("node_id"), "node_path": request.get("node_path"),
+                "node_title": request.get("node_title"), "accepted_at": job["accepted_at"]}
+        if row is not None:
+            row["created_at"] = row.pop("accepted_at")
+            row.update(client_request_id=_hash(identity), turn_ref=_hash(identity), job_identity=identity,
+                parent_turn_id=job["request"].get("parent_turn_id"), archive_client_request_id=job["client_request_id"])
+            scene_path = self.directory / "jobs" / Path(*identity.split("."))
+            if (scene_path / "classroom_scene.json").exists():
+                from run.services.classroom_context import prepare_scene
+                scene = prepare_scene(scene_path, job, {})
+                row.update(tree_revision=scene.get("tree_revision"), node_title=scene.get("node_title"),
+                    node_path=scene.get("node_path"))
+        return row
+
     def _local_questions(self, session_id, user_id=None, tree_id=None, map_id=None, limit=10, before=None, include_pending=False):
         scope = {"session_id": session_id, "user_id": user_id, "tree_id": tree_id, "map_id": map_id}
         state = self._state(scope)
@@ -519,15 +709,8 @@ class KnowledgeQuestionStore:
                 path, job = self._read(identity)
                 if self.scope(job["request"]) != scope: continue
                 if before and _time(job["accepted_at"]) >= _time(before): continue
-                row = self.question(identity)
-                if row is None and include_pending:
-                    request = job["request"]
-                    row = {**self.scope(request), "query": request["query"], "answer": None,
-                        "node_id": request.get("node_id"), "node_path": request.get("node_path"),
-                        "node_title": request.get("node_title"), "accepted_at": job["accepted_at"]}
+                row = self._trajectory_question(identity, job, include_pending=include_pending)
                 if row is not None:
-                    row["created_at"] = row.pop("accepted_at")
-                    row["client_request_id"] = _hash(identity)
                     rows.append(row)
                     if len(rows) >= limit: break
             except QuestionCleared: continue
@@ -603,6 +786,7 @@ class KnowledgeQuestionStore:
         paths = sorted((self.directory / "pending").glob("*/*.json"))
         paths += sorted((self.directory / "delivery_pending").glob("*/*.json"))
         paths += sorted((self.directory / "analysis_pending").glob("*/*.json"))
+        paths += sorted((self.directory / "brief_pending").glob("*/*.json"))
         paths = [path for path in paths if not path.name.startswith(".tmp_")]
         if paths:
             start = self.cursor % len(paths)
@@ -613,10 +797,11 @@ class KnowledgeQuestionStore:
                 try:
                     self.run(identity, answer)
                     self.try_deliver(identity)
+                    self.try_deliver_brief(identity)
                     if finish_analysis is not None: finish_analysis(identity)
                 except QuestionCleared:
                     # User-authorized clear made this pending marker obsolete; keep original evidence.
-                    for category in ("pending", "delivery_pending", "analysis_pending"):
+                    for category in ("pending", "delivery_pending", "analysis_pending", "brief_pending"):
                         self._pending_path(identity, category).unlink(missing_ok=True)
                 except Exception as error:
                     print("[knowledge_questions] replay retained", identity, type(error).__name__)

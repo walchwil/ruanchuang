@@ -1,6 +1,6 @@
 """Gateway HTTP contracts; existing route paths and JSON aliases are preserved."""
-from pydantic import BaseModel, Field
-from typing import Optional, List, Dict, Any
+from pydantic import BaseModel, Field, model_validator
+from typing import Optional, List, Dict, Any, Literal
 
 class RegisterRequest(BaseModel):
     email: str = Field(..., max_length=100)
@@ -17,7 +17,10 @@ class RegisterResponse(BaseModel):
 
 class KnowledgeTreeQARequest(BaseModel):
     session_id: str = Field(..., alias="sessionId")
-    query: str
+    query: str = Field(..., min_length=1, max_length=6000)
+    answer_mode: Literal["fast", "callback"] = Field(default="fast", alias="answerMode")
+    node_content: Optional[str] = Field(default=None, alias="nodeContent", max_length=6000)
+    parent_turn_id: Optional[str] = Field(default=None, alias="parentTurnId", min_length=1, max_length=160)
     client_request_id: Optional[str] = Field(default=None, alias="requestId", min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     user_id: Optional[int] = Field(default=None, alias="userId", ge=1)
     tree_id: Optional[str] = Field(default=None, alias="treeId")
@@ -32,6 +35,12 @@ class KnowledgeTreeQARequest(BaseModel):
     defer_analysis: bool = Field(default=True, alias="deferAnalysis")
     include_history: bool = Field(default=False, alias="includeHistory")
     debug: bool = Field(default=False, description="是否返回详细错误（仅用于排障）")
+
+    @model_validator(mode="after")
+    def callback_scope(self):
+        if self.answer_mode == "callback" and not (self.user_id and self.tree_id and self.node_id):
+            raise ValueError("Callback requires an owned knowledge-tree node")
+        return self
 
     class Config:
         populate_by_name = True
@@ -53,6 +62,11 @@ class KnowledgeTreeChatHistoryRequest(KnowledgeTreeHistoryRequest):
     node_id: str = Field(..., alias="nodeId", min_length=1)
     limit: int = Field(default=50, ge=1, le=100)
     before: Optional[str] = Field(default=None, max_length=256)
+
+
+class KnowledgeTreeQuestionStatusRequest(KnowledgeTreeHistoryRequest):
+    user_id: int = Field(..., alias="userId", ge=1)
+    client_request_id: str = Field(..., alias="requestId", min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 class KnowledgeTreeChatClearRequest(KnowledgeTreeChatHistoryRequest):

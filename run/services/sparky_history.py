@@ -96,6 +96,7 @@ def generate_owned_link(request, project_root, generator):
         result = generator(date_a=request["date_a"], date_b=request["date_b"], user_id=owner,
             force_regen=bool(request.get("force_regen")), save_to_file=bool(request.get("save_to_file", True)),
             use_mock=bool(request.get("mock")),
+            agent_run_id=identity,
             analysis_dir=str(Path(project_root) / "data/data_screenshot/analysis"),
             daily_briefs_dir=str(Path(project_root) / "data/daily_briefs"))
         briefing = result.get("briefing")
@@ -108,6 +109,8 @@ def generate_owned_link(request, project_root, generator):
             raise RuntimeError("Empty SparkyLink generator response")
         directory.mkdir(parents=True, exist_ok=True)
         archive = {"request": request, "payload": payload}
+        if result.get("agent") is not None:
+            archive["agent"] = result["agent"]
         presentation = Path(result.get("archived_at") or "")
         directory_root = (Path(project_root) / "data/daily_briefs").resolve()
         if result.get("archived_at") and presentation.resolve().parent == directory_root and presentation.is_file():
@@ -206,6 +209,19 @@ def persist_link_archive(path):
     payload = archive["payload"]
     if path.name != f"user{payload['user_id']}_{payload['id']}.json":
         raise ValueError("SparkyLink archive owner mismatch")
+    # Replay a failed optional cache write without rerunning either model or changing public history.
+    agent = archive.get("agent")
+    cache_receipt = path.with_suffix(".cache_receipt")
+    if isinstance(agent, dict) and agent.get("cache_publication") == "pending" and not cache_receipt.exists():
+        try:
+            from run.services.sparky_cache import SparkyCache
+            cache = SparkyCache(payload["user_id"], session_factory=requests_session_for_url)
+            acknowledged = cache.publish(agent)
+            _atomic_write_json(str(cache_receipt), {"status": "stored" if acknowledged else "ineligible"})
+        except Exception as error:
+            status = getattr(getattr(error, "response", None), "status_code", None)
+            if status == 409:
+                _atomic_write_json(str(cache_receipt), {"status": "stale"})
     receipt = path.with_suffix(".receipt")
     if receipt.exists():
         return True

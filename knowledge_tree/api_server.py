@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 # 导入 ChromaDB 搜索模块
-from chroma_search import (
+from knowledge_tree.chroma_search import (
     ContextualCompressionSearch,
     create_search_instance,
     add_to_chroma,
@@ -27,26 +27,12 @@ from chroma_search import (
 
 # 尝试导入 LLM 客户端
 try:
-    from openai import OpenAI
+    from skill.text_models import create_text_client, text_model
 
-    def get_qwen_client():
-        """获取 Qwen LLM 客户端"""
-        api_key = os.getenv("DASHSCOPE_API_KEY")
-        if not api_key:
-            env_path = os.path.join(os.path.dirname(__file__), ".env")
-            if os.path.exists(env_path):
-                with open(env_path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        if line.strip().startswith("DASHSCOPE_API_KEY"):
-                            api_key = line.split("=")[1].strip()
-                            break
-        if not api_key:
-            return None
+    def get_text_client():
+        return create_text_client(chat=True, timeout=60)
 
-        ase_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-        return OpenAI(api_key=api_key, base_url=ase_url)
-
-    llm_client = get_qwen_client()
+    llm_client = get_text_client()
 except ImportError:
     llm_client = None
 
@@ -381,7 +367,7 @@ def compression_search(request: CompressionSearchRequest):
 def list_collections():
     """列出所有集合"""
     try:
-        from chroma_search import get_chroma_client
+        from knowledge_tree.chroma_search import get_chroma_client
         client = get_chroma_client()
         collections = client.list_collections()
         return create_response(

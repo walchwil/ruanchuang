@@ -12,6 +12,10 @@ from elite_idea_api import router as elite_idea_router
 from sparky_link_api import router as sparky_link_router
 from photo_api import router as photo_router
 from knowledge_index_api import router as knowledge_index_router
+from classroom_memory_api import router as classroom_memory_router
+from classroom_profile_api import router as classroom_profile_router
+from sparky_sources_api import router as sparky_sources_router
+from sparky_discovery_api import router as sparky_discovery_router
 from database import engine, Base, ensure_schema_compatibility, ensure_legacy_parent_indexes
 
 app = FastAPI(
@@ -65,6 +69,10 @@ app.include_router(elite_idea_router, prefix="/api/v1")
 app.include_router(sparky_link_router, prefix="/api/v1")
 app.include_router(photo_router, prefix="/api/v1")
 app.include_router(knowledge_index_router, prefix="/api/v1")
+app.include_router(classroom_memory_router, prefix="/api/v1")
+app.include_router(classroom_profile_router, prefix="/api/v1")
+app.include_router(sparky_sources_router, prefix="/api/v1")
+app.include_router(sparky_discovery_router, prefix="/api/v1")
 
 @app.get("/")
 def read_root():
@@ -72,4 +80,7 @@ def read_root():
 
 from DB.auth import secure_routes
 secure_routes(app, public={"/", "/api/v1/login", "/api/v1/register"},
-    service_only={"/api/v1/knowledge-cards/{card_id}/reflection"})
+    service_only={"/api/v1/knowledge-cards/{card_id}/reflection", "/api/v1/classroom/brief/append",
+        "/api/v1/sparky/discovery/cache", "/api/v1/sparky/discovery/enqueue", "/api/v1/sparky/discovery/claim",
+        "/api/v1/sparky/discovery/jobs/{job_id}/finish", "/api/v1/sparky/discovery/jobs/previous",
+        "/api/v1/sparky/discovery/jobs/{job_id}/renew", "/api/v1/sparky/discovery/inputs"})

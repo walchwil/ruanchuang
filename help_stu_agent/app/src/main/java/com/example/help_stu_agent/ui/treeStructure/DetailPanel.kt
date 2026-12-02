@@ -185,6 +185,7 @@ fun ChatInlinePanel(
     val bringIntoViewRequester = remember { BringIntoViewRequester() }
     val scope = rememberCoroutineScope()
     var saving by remember(threadKey) { mutableStateOf(false) }
+    var answerMode by remember(sessionTreeId, userId) { mutableStateOf(if (userId == null) "fast" else "callback") }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
 
@@ -202,7 +203,9 @@ fun ChatInlinePanel(
                         treeId = treeId,
                         userId = userId,
                         nodePath = nodePath,
-                        nodeTitle = nodeTitle
+                        nodeTitle = nodeTitle,
+                        answerMode = answerMode,
+                        nodeContent = nodeContentForContext
                     )
                     if (accepted) {
                         if (input.text.trim() == t) input = TextFieldValue("")
@@ -253,6 +256,17 @@ fun ChatInlinePanel(
 
             Spacer(Modifier.height(AppTokens.Space.m))
 
+            Row(horizontalArrangement = Arrangement.spacedBy(AppTokens.Space.s)) {
+                FilterChip(selected = answerMode == "fast", onClick = { answerMode = "fast" },
+                    enabled = !saving, label = { Text("快速回答") })
+                FilterChip(selected = answerMode == "callback", onClick = { answerMode = "callback" },
+                    enabled = !saving && userId != null, label = { Text("callback") })
+            }
+            if (answerMode == "callback") {
+                Text("关联以前学过的内容，按需提炼要点并记录到今日回顾。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(AppTokens.Space.s))
+            }
             // Message List
             thread?.forEach { m ->
                 if (m.role != "system") {

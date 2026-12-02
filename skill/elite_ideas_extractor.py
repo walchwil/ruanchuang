@@ -6,6 +6,7 @@
 
 约束：每份讲义固定产出 2 条 Elite Ideas（用于 elite_idea_cards 表）。
 """
+from skill.responses_api import response_request, response_text
 import os
 import time
 import json
@@ -23,12 +24,13 @@ from run.services.elite_generation import EliteGenerationCheckpoint
 from run.services.elite_history import owned_filename
 from run.services.screenshot_service import atomic_write_bytes
 from .briefing_storage import atomic_write_text
-from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR
+from .config import ZHIZENGZENG_API_KEY, OUTPUT_DIR
+from .text_models import create_text_client, text_model
+MODEL_NAME = text_model()
 
 
 # 初始化客户端
-client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL,
-                timeout=Timeout(180, connect=10), max_retries=0)
+client = create_text_client()
 
 # 项目根目录（用于将落盘路径与启动 cwd 解耦）
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -161,17 +163,18 @@ def extract_elite_ideas(text: str, max_tokens: int = 4096, temperature: float = 
 
 请按照要求格式输出分析结果。"""
         
-        response = client.chat.completions.create(
+        response = client.responses.create(
             model=MODEL_NAME,
-            messages=[
+            **response_request([
                 {"role": "system", "content": ELITE_IDEAS_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
-            ],
+            ]),
             temperature=temperature,
-            max_tokens=max_tokens,
+            max_output_tokens=max_tokens,
+            store=False,
         )
         
-        result = response.choices[0].message.content
+        result = response_text(response)
         return result
         
     except Exception as e:
@@ -585,21 +588,22 @@ def build_db_aligned_payload(elite_ideas_content: str, max_tokens: int = 2048) -
     }
     """
     try:
-        response = client.chat.completions.create(
+        response = client.responses.create(
             model=MODEL_NAME,
-            messages=[
+            **response_request([
                 {"role": "system", "content": DB_JSON_SYSTEM_PROMPT},
                 {
                     "role": "user",
                     "content": f"请将以下 Elite Ideas 内容结构化为目标 JSON:\n\n{elite_ideas_content}",
                 },
-            ],
+            ]),
             temperature=0.2,
-            max_tokens=max_tokens,
-            response_format={"type": "json_object"},
+            max_output_tokens=max_tokens,
+            text={'format': {'type': 'json_object'}},
+            store=False,
         )
 
-        content = response.choices[0].message.content
+        content = response_text(response)
         parsed = json.loads(content)
         raw_cards = parsed.get("elite_idea_cards", []) if isinstance(parsed, dict) else []
         if not isinstance(raw_cards, list):

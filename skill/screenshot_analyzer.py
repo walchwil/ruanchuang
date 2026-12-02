@@ -1,3 +1,4 @@
+from skill.responses_api import response_request, response_text
 import os
 import time
 import json
@@ -73,23 +74,24 @@ def analyze_screenshot_bytes(image_bytes):
     print("🧠 正在进行视觉分析与知识库比对...")
     
     try:
-        response = client.chat.completions.create(
+        response = client.responses.create(
             model=MODEL_NAME,
-            messages=[
+            **response_request([
                 {"role": "system", "content": system_prompt},
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": f"这是我的历史笔记库数据：\n{context_str}\n\n请分析下面这张截图，找出它和我的笔记库有什么关联？"},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}}
+                        {"type": "input_text", "text": f"这是我的历史笔记库数据：\n{context_str}\n\n请分析下面这张截图，找出它和我的笔记库有什么关联？"},
+                        {"type": "input_image", "image_url": f"data:image/jpeg;base64,{base64_image}"}
                     ]
                 }
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.3
+            ]),
+            text={'format': {'type': 'json_object'}},
+            temperature=0.3,
+            store=False,
         )
 
-        analysis_result = response.choices[0].message.content
+        analysis_result = response_text(response)
         return {
             "status": "success", 
             "process_time": f"{time.time() - start_time:.2f}s", 
@@ -160,23 +162,24 @@ def extract_all_info_from_screenshot_bytes(image_bytes):
         print("🧾 正在提取截图中的全量信息...")
 
         try:
-                response = client.chat.completions.create(
+                response = client.responses.create(
                         model=MODEL_NAME,
-                        messages=[
+                        **response_request([
                                 {"role": "system", "content": system_prompt},
                                 {
                                         "role": "user",
                                         "content": [
-                                                {"type": "text", "text": "请提取这张截图中的所有可识别信息，并按约定 JSON 返回。"},
-                                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}}
+                                                {"type": "input_text", "text": "请提取这张截图中的所有可识别信息，并按约定 JSON 返回。"},
+                                                {"type": "input_image", "image_url": f"data:image/jpeg;base64,{base64_image}"}
                                         ]
                                 }
-                        ],
-                        response_format={"type": "json_object"},
-                        temperature=0.1
-                )
+                        ]),
+                        text={'format': {'type': 'json_object'}},
+                        temperature=0.1,
+                        store=False,
+                    )
 
-                extract_result = response.choices[0].message.content
+                extract_result = response_text(response)
                 return {
                         "status": "success",
                         "process_time": f"{time.time() - start_time:.2f}s",
@@ -190,6 +193,8 @@ def extract_all_info_from_screenshot_bytes(image_bytes):
 def analyze_screenshot_brief_association(extracted_info: dict, daily_brief: dict):
     """基于已保存的截图提取结果与每日简报做关联分析（不重复做视觉识别）"""
     start_time = time.time()
+    from .text_models import create_text_client, text_model
+    text_client = create_text_client()
 
     system_prompt = """
     你是一个学习关联分析引擎。
@@ -228,20 +233,21 @@ def analyze_screenshot_brief_association(extracted_info: dict, daily_brief: dict
     }
 
     try:
-        response = client.chat.completions.create(
-            model=MODEL_NAME,
-            messages=[
+        response = text_client.responses.create(
+            model=text_model(),
+            **response_request([
                 {"role": "system", "content": system_prompt},
                 {
                     "role": "user",
                     "content": f"请做截图与每日简报关联分析：\n{json.dumps(user_payload, ensure_ascii=False)}",
                 },
-            ],
-            response_format={"type": "json_object"},
+            ]),
+            text={'format': {'type': 'json_object'}},
             temperature=0.2,
+            store=False,
         )
 
-        association_result = response.choices[0].message.content
+        association_result = response_text(response)
         return {
             "status": "success",
             "process_time": f"{time.time() - start_time:.2f}s",

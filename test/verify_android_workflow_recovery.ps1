@@ -1,4 +1,4 @@
-param([string]$Serial = 'emulator-5554', [ValidateSet('question','pdf','pdf_dag','photo','recommendation','meeting')][string]$Workflow = 'question', [switch]$MeetingEarlyReinstall)
+param([string]$Serial = 'emulator-5554', [ValidateSet('question','classroom','pdf','pdf_dag','photo','recommendation','meeting')][string]$Workflow = 'question', [switch]$MeetingEarlyReinstall)
 $ErrorActionPreference = 'Stop'
 $workspace = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if ((Split-Path -Qualifier $workspace) -ne 'D:' -or $Serial -notmatch '^emulator-\d+$') { throw 'Use a disposable emulator and D: storage' }
@@ -22,6 +22,7 @@ $directory = Join-Path $env:TEMP ('native-' + $Workflow + '-' + [Guid]::NewGuid(
 $log = Join-Path $env:TEMP ('android-' + $Workflow + '-recovery.log')
 $testMethod = switch ($Workflow) {
     'question' { 'com.example.help_stu_agent.QuestionRecoveryRuntimeTest#offlineQueueLinkedHistoryClearAndRealReinstall' }
+    'classroom' { 'com.example.help_stu_agent.ClassroomAgentRuntimeTest#callbackUsesOwnedLongTermMemoryAndVisibleDailyRecap' }
     'pdf' { 'com.example.help_stu_agent.PdfRecoveryRuntimeTest#offlinePdfSurvivesProcessAndServerRestartAndReinstall' }
     'pdf_dag' { 'com.example.help_stu_agent.PdfRecoveryRuntimeTest#independentModulesPublishBeforeBriefAndRecoverWithoutPhone' }
     'photo' { 'com.example.help_stu_agent.PhotoRecoveryRuntimeTest#offlinePhotoSurvivesDeviceAndServerRestartAndReinstall' }
@@ -76,7 +77,7 @@ function Stop-Helper($Helper) {
 function Start-Helper($Fixture, [bool]$Resume = $false) {
     $source = Join-Path $workspace ('test/' + $Fixture[0])
     $arguments = @('"' + $source + '"','"' + (Join-Path $directory $Fixture[1]) + '"')
-    if ($Fixture[1] -eq 'gateway') { $arguments += $Workflow }
+    if ($Fixture[1] -eq 'gateway' -or $Workflow -eq 'classroom') { $arguments += $Workflow }
     if ($Resume) { $arguments += '--resume' }
     $suffix = if ($Resume) { 'resumed' } else { 'initial' }
     $helper = Start-Process -FilePath $python -ArgumentList $arguments -PassThru -WindowStyle Hidden `
@@ -120,7 +121,9 @@ try {
     Set-Content -LiteralPath $log -Value ''
     Set-Network $true
     Invoke-Phase 'login'
-    if ($Workflow -eq 'recommendation') {
+    if ($Workflow -eq 'classroom') {
+        Write-Output 'Native classroom modes, tools, owned memories and recap verified'
+    } elseif ($Workflow -eq 'recommendation') {
         Invoke-Phase 'online'
     } else {
     Set-Network $false

@@ -1,9 +1,16 @@
+from pathlib import Path
+from dotenv import load_dotenv
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from skill.responses_api import response_request, response_text
 from openai import OpenAI
 import os
 
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+
 # 初始化 DeepSeek 客户端
 client = OpenAI(
-    api_key="REMOVED_API_KEY",  # 替换为你的 API Key
+    api_key=os.environ["LEGACY_DEEPSEEK_API_KEY"],  # 从环境变量或根 .env 读取
     base_url="https://api.deepseek.com"
 )
 
@@ -48,17 +55,18 @@ def semantic_rewrite(history, current_query):
     【重写结果】
     """
 
-    response = client.chat.completions.create(
-        model="deepseek-chat",  # 使用 DeepSeek-V3
-        messages=[
+    response = client.responses.create(
+                   model="deepseek-chat",
+                   **response_request([
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt}
-        ],
-        temperature=0.1,  # 重写任务需要低随机性，确保稳定
-        max_tokens=100    # 输出通常很短
-    )
+        ]),
+                   temperature=0.1,
+                   max_output_tokens=100,
+                   store=False,
+               )
 
-    return response.choices[0].message.content.strip()
+    return response_text(response).strip()
 
 # ================= 模拟测试 =================
 

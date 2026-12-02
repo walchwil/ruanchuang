@@ -145,6 +145,22 @@ from skill.sparklink_brief_generator import process_sparklink_brief
 
 # 初始化 FastAPI
 app = FastAPI(title="PDF to NoteCard API")
+
+
+@app.on_event("startup")
+async def _prepare_knowledge_encoder():
+    # Prepare inside the serving process before recovery threads or requests can load models.
+    from knowledge_tree.chroma_search import get_owned_embedding_function, get_chroma_client
+    def prepare():
+        encoder = get_owned_embedding_function()
+        vectors = encoder(["知识树服务启动语义检索检查"])
+        if len(vectors) != 1 or not len(vectors[0]):
+            raise RuntimeError("Knowledge encoder startup verification failed")
+        get_chroma_client(_kt_get_chroma_path())
+        print(f"Knowledge encoder ready in serving process: {getattr(encoder, 'device', 'hash fixture')}, "
+              f"{len(vectors[0])} dimensions", flush=True)
+    await asyncio.to_thread(prepare)
+
 from run.services.job_coordination import validate_worker_configuration
 validate_worker_configuration()
 app.include_router(chat_router)
@@ -155,6 +171,8 @@ app.include_router(screenshots_router)
 app.include_router(activities_router)
 from run.api.pdf_workflows import router as pdf_workflows_router
 app.include_router(pdf_workflows_router)
+from run.api.open_source import router as open_source_router
+app.include_router(open_source_router)
 
 
 @app.post("/register", response_model=RegisterResponse)

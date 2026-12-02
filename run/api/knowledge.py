@@ -1,5 +1,5 @@
 """Knowledge-tree routes and question orchestration behind the common gateway."""
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 import threading
 from collections import OrderedDict
 from run.services.job_stores import QUESTION_JOBS, PDF_JOBS
@@ -9,14 +9,34 @@ from datetime import datetime
 from fastapi import HTTPException, BackgroundTasks, Response
 from typing import Dict, Any, Optional
 from run.api.gateway_schemas import KnowledgeTreeQARequest, KnowledgeTreeHistoryRequest, KnowledgeTreeChatHistoryRequest, KnowledgeTreeChatClearRequest, KnowledgeTreeIngestTreeRequest, KnowledgeTreeDocumentsAddRequest
+from run.api.gateway_schemas import KnowledgeTreeQuestionStatusRequest
 from run.services.knowledge_trajectory import load_recent_questions as _load_recent_knowledge_questions
 from run.services.knowledge_index import flatten_tree_to_docs as _kt_flatten_tree_to_docs
 from run.services.knowledge_questions import QuestionCleared, QuestionAnswerPending, _time as _question_time
+from knowledge_tree.personalization import ClassroomProfileSnapshot, ClassroomProfileWrite, ClassroomPersonalization
 
 router = APIRouter()
 PDF_WORKFLOW_VERSION = 1
 _KT_SESSION_LOCK = threading.Lock()
 _KT_QA_SESSIONS = OrderedDict()
+
+
+@router.get("/knowledge_tree/profile", response_model=ClassroomProfileSnapshot)
+def knowledge_tree_profile(user_id: int = Query(..., ge=1)):
+    from run.services.classroom_personalization import read_profile
+    return read_profile(user_id)
+
+
+@router.put("/knowledge_tree/profile", response_model=ClassroomProfileSnapshot)
+def knowledge_tree_update_profile(body: ClassroomProfileWrite):
+    from run.services.classroom_personalization import write_profile
+    return write_profile(body)
+
+
+@router.get("/knowledge_tree/personalization", response_model=ClassroomPersonalization)
+def knowledge_tree_personalization(user_id: int = Query(..., ge=1)):
+    from run.services.classroom_personalization import prepare_personalization
+    return prepare_personalization(user_id)
 
 def _kt_create_response(code: int, message: str, data: Any = None, error: str | None = None) -> Dict[str, Any]:
     resp: Dict[str, Any] = {
@@ -91,7 +111,7 @@ def _kt_get_or_create_session(session_id: str, user_id=None, tree_id=None, map_i
 def knowledge_tree_health():
     with _KT_SESSION_LOCK:
         sessions = len(_KT_QA_SESSIONS)
-    return _kt_create_response(200, "healthy", {"sessions": sessions, "cardReflectionVersion": 1, "pdfWorkflowVersion": PDF_WORKFLOW_VERSION})
+    return _kt_create_response(200, "healthy", {"sessions": sessions, "cardReflectionVersion": 1, "pdfWorkflowVersion": PDF_WORKFLOW_VERSION, "classroomAgentVersion": 4})
 
 
 @router.post("/api/v1/documents/add")
@@ -130,24 +150,90 @@ def knowledge_tree_documents_add(request: KnowledgeTreeDocumentsAddRequest):
 def _answer_knowledge_question(payload):
     request = KnowledgeTreeQARequest(**payload)
     qa = _kt_get_or_create_session(request.session_id, request.user_id, request.tree_id, request.map_id)
-    context = {key: getattr(request, key) for key in ("user_id", "map_id", "tree_id", "source", "node_id", "node_path", "node_title")}
+    context = {key: getattr(request, key) for key in ("user_id", "map_id", "tree_id", "source", "node_id", "node_path", "node_title", "node_content", "parent_turn_id")}
     from run.services.question_scopes import scope_snapshot
     linked = scope_snapshot(QUESTION_JOBS, QUESTION_JOBS.scope(payload))
     if linked.get("map_id"): context["map_id"] = linked["map_id"]
     with qa.request_lock:
         prior, cutoff = QUESTION_JOBS.local_questions(request.session_id, request.user_id, request.tree_id, request.map_id,
-            before=payload.get("_accepted_at"), include_pending=True)
+            before=payload.get("_accepted_at"), include_pending=True, limit=50)
+        parent = None
+        if request.parent_turn_id and payload.get("_accepted_at"):
+            parent = QUESTION_JOBS.parent_question(payload, request.parent_turn_id, before=payload["_accepted_at"])
+            if parent is not None: prior.append(parent)
         entries = {}
         for row in list(getattr(qa, "trajectory_history", [])) + prior:
             created = row.get("created_at")
             if cutoff and (not created or _question_time(created) <= _question_time(cutoff)): continue
             if created and payload.get("_accepted_at") and _question_time(created) >= _question_time(payload["_accepted_at"]): continue
             entries[(_question_time(created) if created else None, row.get("query"), row.get("node_id"))] = row
-        previous = sorted(entries.values(), key=lambda row: _question_time(row.get("created_at") or "0001-01-01T00:00:00+00:00"))[-qa.conversation_history.max_turns:]
+        previous = sorted(entries.values(), key=lambda row: _question_time(row.get("created_at") or "0001-01-01T00:00:00+00:00"))[-50:]
+        if parent is not None and parent not in previous:
+            previous.insert(0, parent)
         qa.restore_conversation_history(previous)
+        if payload.get("_job_id") and request.user_id and request.node_id:
+            from run.services.classroom_context import prepare_scene
+            from run.services.learning_episode_store import retrieve_episodes
+            from knowledge_tree.learning_memory import learning_packet
+            path, job = QUESTION_JOBS._read(payload["_job_id"])
+            context = prepare_scene(path, job, context)
+            related_ids = [row["id"] for row in context.get("topology", {}).get("related", [])]
+            semantic_ids = []
+            try:
+                filters = [{"userId": request.user_id}, {"treeId": request.tree_id}]
+                if context.get("map_id"): filters.append({"mapId": context["map_id"]})
+                semantic = qa.retrieve_learning_context(request.query, 8,
+                    context.get("node_title") or "", where={"$and": filters})
+                semantic_ids = [row["jobIdentity"] for row in semantic.get("metadatas", [])
+                    if row.get("episodeVersion") == 2 and row.get("jobIdentity")]
+            except Exception:
+                pass  # A missing vector index does not hide durable episode evidence.
+            import sqlite3
+            memory_available = True
+            try:
+                episodes = retrieve_episodes(QUESTION_JOBS, job["request"], before=job["accepted_at"],
+                    query=request.query + " " + (context.get("node_title") or ""), node_id=request.node_id,
+                    tree_revision=context.get("tree_revision"), related_ids=related_ids, semantic_identities=semantic_ids)
+            except (sqlite3.DatabaseError, OSError):
+                episodes, memory_available = [], False
+            context["learning_packet"] = learning_packet(previous, episodes, query=request.query,
+                node_id=request.node_id, related_ids=related_ids, parent_turn_id=request.parent_turn_id)
+            context["learning_packet"]["analysis_catalogue_available"] = memory_available
+        agent, extra = None, {}
+        if request.answer_mode == "callback":
+            if not request.user_id or not request.tree_id or not request.node_id or not payload.get("_job_id"):
+                raise ValueError("Callback requires an owned classroom question")
+            from run.services.classroom_agent import ClassroomAgent
+            path, job = QUESTION_JOBS._read(payload["_job_id"])
+            agent = ClassroomAgent(path, job, payload["_job_id"], qa)
+            extra["answer_generator"] = agent.answer
         result = qa.answer(query=request.query, n_learning_results=request.n_learning_results, n_qa_results=request.n_qa_results,
-            save_analysis=bool(request.save_analysis) and not request.defer_analysis,
-            node_context=context, trajectory=previous, generate_analysis=not request.defer_analysis)
+            save_analysis=bool(request.save_analysis) and not request.defer_analysis and context.get("learning_packet") is None,
+            node_context=context, trajectory=previous, generate_analysis=not request.defer_analysis and context.get("learning_packet") is None, **extra)
+        if context.get("learning_packet") is not None:
+            from knowledge_tree.learning_memory import turn_ref
+            packet = context["learning_packet"]
+            wanted = {row["turn_ref"] for row in packet["raw_turns"]}
+            evidence = [{**row, "turn_ref": turn_ref(row)} for row in previous if turn_ref(row) in wanted]
+            evidence.append({"turn_ref": QUESTION_JOBS.acknowledgement(payload["_job_id"])["receiptId"],
+                "job_identity": payload["_job_id"], "created_at": payload["_accepted_at"],
+                "node_id": request.node_id, "query": request.query, "answer": result["answer"]})
+            result["analysis_inputs"] = {"scene": {k: v for k, v in context.items() if k != "learning_packet"},
+                "tree_revision": context.get("tree_revision"), "evidence": evidence,
+                "previous_episodes": packet["episodes"], "knowledge": result.get("qa_context", []),
+                "concept_states": packet["concept_states"],
+                "previous_claim_refs": [claim["claim_ref"] for episode in packet["episodes"] for claim in episode["claims"]]}
+            result["learning_memory"] = {"version": 1, "topology_status": context["topology_status"],
+                "analysis_catalogue_available": packet["analysis_catalogue_available"],
+                "tree_revision": context.get("tree_revision"), "episode_refs": [row["episode_ref"] for row in packet["episodes"]],
+                "raw_turn_refs": [row["turn_ref"] for row in packet["raw_turns"]],
+                "unprocessed_turn_refs": packet["unprocessed_turn_refs"], "parent_available": packet["parent_available"],
+                "omitted_turn_count": packet["omitted_turn_count"], "budget_exceeded": packet["budget_exceeded"]}
+            if request.save_analysis and not request.defer_analysis:
+                from knowledge_tree.learning_memory import episode_text
+                result["inline_learning_episode"] = qa.generate_learning_episode(result["analysis_inputs"])
+                result["learning_analysis"] = episode_text(result["inline_learning_episode"])
+        if agent: result.update(agent.metadata())
         if str(result.get("answer") or "").startswith(("生成回答失败:", "LLM 客户端未初始化")):
             qa.restore_conversation_history(previous)
             raise QuestionAnswerPending(result)
@@ -158,15 +244,21 @@ def _answer_knowledge_question(payload):
 def _complete_knowledge_question_analysis(identity):
     _, job = QUESTION_JOBS._read(identity)
     payload = job["request"]
-    if not payload.get("save_analysis", True) or not payload.get("defer_analysis", True): return
+    if not payload.get("save_analysis", True): return
+    if not payload.get("defer_analysis", True) and not (QUESTION_JOBS.result(identity) or {}).get("inline_learning_episode"): return
     qa = _kt_get_or_create_session(payload["session_id"], payload.get("user_id"), payload.get("tree_id"), payload.get("map_id"))
     def generate(result):
+        if result.get("inline_learning_episode"):
+            return result["inline_learning_episode"]
+        if result.get("analysis_inputs"):
+            return qa.generate_learning_episode(result["analysis_inputs"])
         return qa.generate_learning_analysis(query=result["query"], answer=result["answer"],
             learning_context=list(result.get("learning_context") or []), qa_context=list(result.get("qa_context") or []))
     return QUESTION_JOBS.analyze(identity, generate, qa.save_learning_analysis)
 
 
 def _complete_knowledge_question(identity):
+    QUESTION_JOBS.try_deliver_brief(identity)
     QUESTION_JOBS.try_deliver(identity)
     try:
         _complete_knowledge_question_analysis(identity)
@@ -192,10 +284,21 @@ def knowledge_tree_qa_ask(request: KnowledgeTreeQARequest, background_tasks: Bac
         except QuestionAnswerPending as pending:
             result, completed = pending.result, False
         # The answer and optional analysis inputs are durable before the HTTP response is sent.
+        if completed and result.get("inline_learning_episode"):
+            try: _complete_knowledge_question_analysis(identity)
+            except Exception as error:
+                print("[knowledge_questions] inline analysis commit retained", identity, type(error).__name__)
         if completed: background_tasks.add_task(_complete_knowledge_question, identity)
         response.headers["X-Knowledge-Question-Version"] = "1"
         response.headers["X-Knowledge-Question-Completed"] = "1" if completed else "0"
         acknowledgement = QUESTION_JOBS.acknowledgement(identity)
+        brief_status = "not_ready"
+        if completed:
+            try: brief_status = QUESTION_JOBS.brief_status(identity)
+            except Exception as error:
+                # Optional recap state must not hide the already-durable primary answer.
+                brief_status = "unavailable"
+                print("[knowledge_questions] recap status unavailable", identity, type(error).__name__)
         qa = _kt_get_or_create_session(request.session_id, request.user_id, request.tree_id, request.map_id)
         with qa.request_lock:
             data: Dict[str, Any] = {
@@ -210,6 +313,16 @@ def knowledge_tree_qa_ask(request: KnowledgeTreeQARequest, background_tasks: Bac
                 "rewrittenQuery": result.get("rewritten_query"),
                 "retrievedNodeIds": result.get("retrieved_node_ids", []),
                 "retrievalLatencyMs": result.get("retrieval_latency_ms"),
+                "answerMode": result.get("answer_mode", "fast"),
+                "agentTrace": result.get("agent_trace", []),
+                "memorySources": result.get("memory_sources", []),
+                "briefSaved": brief_status == "saved",
+                "briefStatus": brief_status,
+                "answerStatus": "saved" if completed else "pending",
+                "executionPolicy": result.get("execution_policy", "deterministic_io"),
+                "runtime": result.get("runtime", "rag"),
+                "teachingAction": result.get("teaching_action"),
+                "learningMemory": result.get("learning_memory"),
                 "nodeId": request.node_id,
                 **acknowledgement,
                 "acknowledgedRequest": {**request.model_dump(by_alias=True), "requestId": acknowledgement["requestId"], "query": query},
@@ -235,6 +348,19 @@ def knowledge_tree_qa_ask(request: KnowledgeTreeQARequest, background_tasks: Bac
             msg = f"问答失败: {type(e).__name__}: {e}"
             raise HTTPException(status_code=500, detail=_kt_create_response(500, msg, error="MODEL_ERROR"))
         raise HTTPException(status_code=500, detail=_kt_create_response(500, "问答失败", error="MODEL_ERROR"))
+
+
+@router.post("/knowledge_tree/question/status")
+def knowledge_tree_question_status(request: KnowledgeTreeQuestionStatusRequest):
+    """Read the existing owned operation; never accept new work, retrieve, or call a model."""
+    try:
+        return _kt_create_response(200, "success", QUESTION_JOBS.status(**request.model_dump()))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=_kt_create_response(404, "问题请求不存在", error="QUESTION_NOT_FOUND"))
+    except QuestionCleared:
+        raise HTTPException(status_code=410, detail=_kt_create_response(410, "问题记录已清空", error="HISTORY_CLEARED"))
+    except Exception:
+        raise HTTPException(status_code=503, detail=_kt_create_response(503, "问题状态暂不可用", error="STATUS_UNAVAILABLE"))
 
 
 @router.post("/knowledge_tree/history")
@@ -350,7 +476,7 @@ def knowledge_tree_ingest_tree(request: KnowledgeTreeIngestTreeRequest):
         ids = [f"{batch_id}:{suf}" for suf in id_suffixes]
 
         try:
-            from chroma_search import ContextualCompressionSearch  # type: ignore
+            from knowledge_tree.chroma_search import ContextualCompressionSearch
         except Exception as e:
             raise HTTPException(status_code=500, detail=_kt_create_response(500, f"导入 chroma_search 失败: {e}", error="IMPORT_ERROR"))
 

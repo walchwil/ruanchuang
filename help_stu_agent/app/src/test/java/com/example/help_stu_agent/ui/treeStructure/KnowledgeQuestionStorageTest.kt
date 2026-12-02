@@ -22,6 +22,22 @@ class KnowledgeQuestionStorageTest {
     private fun historyItem(id: String, second: Int) = NodeChatHistoryItem(id, "a".repeat(64),
         "2026-10-03T10:11:${second.toString().padStart(2, '0')}Z", "question-$id", "answer-$id", "current")
 
+    @Test fun callbackModeAndNodeContextSurviveRestartAndCannotChangeOnRetry() {
+        val pending = folder.newFolder("callback-pending")
+        val cache = folder.newFolder("callback-cache")
+        val original = task("callback").let { it.copy(request = it.request.copy(
+            answerMode = "callback", nodeContent = "先验与后验的节点解释")) }
+        KnowledgeQuestionStorage(pending, cache).reserve(original)
+        val restored = KnowledgeQuestionStorage(pending, cache).read(7, "callback")!!
+        assertEquals(original, restored)
+        assertEquals("callback", restored.request.answerMode)
+        assertEquals("先验与后验的节点解释", restored.request.nodeContent)
+        try {
+            KnowledgeQuestionStorage(pending, cache).reserve(original.copy(request = original.request.copy(answerMode = "fast")))
+            fail("Mode changes must not reuse a durable request identity")
+        } catch (_: IllegalArgumentException) {}
+    }
+
     @Test fun originalRequestSurvivesRestartOfflineLostAcknowledgementAndAccountSwitch(): Unit = runBlocking {
         val pending = folder.newFolder("original-pending")
         val cache = folder.newFolder("original-cache")

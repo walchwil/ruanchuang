@@ -1,3 +1,4 @@
+from skill.responses_api import response_request, response_text
 import os
 import time
 import json
@@ -5,11 +6,13 @@ import fitz
 import threading
 from datetime import datetime, timezone
 from openai import OpenAI
-from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR
+from .config import OUTPUT_DIR
+from .text_models import create_text_client, text_model
+MODEL_NAME = text_model()
 from .mem0_manager import upload_card_to_mem0
 
 # 初始化客户端
-client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL)
+client = create_text_client()
 
 
 def extract_text_fast(pdf_path, max_pages=15):
@@ -44,16 +47,17 @@ def generate_card_json(text):
     3. 只返回纯 JSON，不要 Markdown 代码块。
     """
     try:
-        response = client.chat.completions.create(
+        response = client.responses.create(
             model=MODEL_NAME,
-            messages=[
+            **response_request([
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": f"内容如下：\n{text[:30000]}"}
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.3
+            ]),
+            text={'format': {'type': 'json_object'}},
+            temperature=0.3,
+            store=False,
         )
-        return response.choices[0].message.content
+        return response_text(response)
     except Exception as e:
         print(f"LLM调用错误: {e}")
         return None

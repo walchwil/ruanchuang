@@ -54,6 +54,10 @@ object AuthenticatedHttp {
                 throw IOException("Pending request belongs to another account")
             }
             val authenticated = request.newBuilder().removeHeader("Authorization")
+            // Free ngrok endpoints otherwise may return a browser confirmation page.
+            if (request.url.host.endsWith(".ngrok-free.app") || request.url.host.endsWith(".ngrok-free.dev")) {
+                authenticated.header("ngrok-skip-browser-warning", "1")
+            }
             if (!token.isNullOrBlank()) authenticated.header("Authorization", "Bearer $token")
             chain.proceed(authenticated.build())
         }

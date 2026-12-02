@@ -1,9 +1,11 @@
+from skill.responses_api import response_request, response_text
 import os
 from openai import OpenAI
 try:
-    from .api import get_qwen_client
+    from .api import get_text_client
 except ImportError:  # 兼容：直接运行脚本
-    from api import get_qwen_client
+    from api import get_text_client
+from skill.text_models import text_model
 
 
 def _to_text(value) -> str:
@@ -29,7 +31,7 @@ def _to_text(value) -> str:
 
 def zip_content(text):
     """
-    压缩函数：使用Qwen模型将搜索到的的内容简要呈现为一段话
+    使用项目配置的文本模型精简搜索结果。
     
     参数:
         text: str - 要压缩的文本
@@ -41,9 +43,9 @@ def zip_content(text):
     if not raw_text.strip():
         return "无内容可供压缩"
     
-    print("📦 [压缩] 正在使用Qwen精简内容...")
+    print("📦 [压缩] 正在精简内容...")
     
-    client = get_qwen_client()
+    client = get_text_client()
     
     prompt = f"""请将以下内容精简按照核心要点总结为几段话：
 
@@ -59,20 +61,21 @@ def zip_content(text):
 
     try:
         if client:
-            resp = client.chat.completions.create(
-                model="qwen-plus",
-                messages=[
+            resp = client.responses.create(
+                model=text_model(),
+                **response_request([
                     {"role": "system", "content": "你是一个文字精简助手，擅长将内容压缩为简洁的摘要。"},
                     {"role": "user", "content": prompt}
-                ],
+                ]),
                 temperature=0.7,
-                max_tokens=1000
+                max_output_tokens=1000,
+                store=False,
             )
-            result = resp.choices[0].message.content.strip()
+            result = response_text(resp).strip()
             print("✅ 压缩完成")
             return result
         else:
-            return "⚠️ 未找到Qwen API Key（DASHSCOPE_API_KEY），无法压缩。"
+            return "⚠️ 文本模型未配置，无法压缩。"
             
     except Exception as e:
-        return f"❌ Qwen调用失败: {e}"
+        return f"❌ 文本模型调用失败: {e}"

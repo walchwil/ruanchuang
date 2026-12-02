@@ -1,0 +1,24 @@
+{
+  "scope": "synthetic educational mechanism-retrieval examples; manually assigned relevance, not production student evaluation",
+  "sources": [
+    {"id":"lstm","kind":"brief","title":"LSTM基本原理","text":"第一次接触门控：输入门、遗忘门和输出门通过可学习的系数选择性调节信息。信息不必全部通过，网络能学习保留什么、忘记什么、向外输出什么。"},
+    {"id":"gate-idea","kind":"elite","title":"让信息通路学习何时开放","text":"门控把固定的信息流改成由上下文决定的信息选择。调节强度而非一律处理全部信号，是一个可迁移的系统设计思想。"},
+    {"id":"kalman","kind":"brief","title":"卡尔曼滤波","text":"先根据动态模型预测，再用新观测修正预测。依据预测和观测的不确定程度设置权重，递归更新状态估计。"},
+    {"id":"pca","kind":"brief","title":"主成分分析","text":"中心化数据后寻找解释较多方差的正交方向，将数据投影到较少方向。改变表示空间，保留主要变化，压缩冗余。"},
+    {"id":"fourier","kind":"brief","title":"傅里叶变换","text":"把时间信号表示为不同频率分量的组合。换到频率空间以后，周期结构及各频率上的操作更容易看清。"},
+    {"id":"inverse","kind":"brief","title":"信道均衡与正则化逆问题","text":"接收信号经过信道混合并叠加噪声。根据观测恢复原信号时，直接求逆可能放大噪声，需要依据问题条件加入正则化以获得稳定解。"},
+    {"id":"bayes","kind":"brief","title":"贝叶斯更新","text":"通过先验表达已有认识，用观测的似然更新后验。新证据不是抹去已有知识，而是调整不同假设的可信程度。"},
+    {"id":"lagrange","kind":"brief","title":"拉格朗日乘子","text":"把约束通过辅助变量引入目标函数，让约束问题转化为更便于统一处理的形式。辅助结构用于表达原问题的限制。"},
+    {"id":"optics","kind":"brief","title":"双缝干涉","text":"光程差导致相位差，来自两条路径的光在屏幕上叠加，产生明暗条纹。"},
+    {"id":"marketing","kind":"elite","title":"营销门槛与客户筛选","text":"会员门槛和营销优惠影响客户选择。这是商业规则，不能仅因出现门字就当作神经网络门控。"}
+  ],
+  "cases": [
+    {"id":"gated-attention","queries":["Gated Attention 门控 注意力 信息", "可学习的门选择性控制信息流"],"relevant_ids":["lstm","gate-idea"]},
+    {"id":"prediction-correction","queries":["预测之后依据观测的不确定性加权修正状态"],"relevant_ids":["kalman"]},
+    {"id":"representation-compression","queries":["改变表示空间 保留主要变化 压缩冗余 维度"],"relevant_ids":["pca"]},
+    {"id":"frequency-view","queries":["把复杂信号分成各个频率再处理 周期"],"relevant_ids":["fourier"]},
+    {"id":"image-restoration","queries":["图像去模糊 退化观测 逆问题 正则化 防止噪声放大"],"relevant_ids":["inverse"]},
+    {"id":"evidence-update","queries":["用新证据更新已有认识 先验 假设可信程度"],"relevant_ids":["bayes"]},
+    {"id":"auxiliary-constraint","queries":["引入辅助变量 将约束统一纳入目标"],"relevant_ids":["lagrange"]}
+  ]
+}

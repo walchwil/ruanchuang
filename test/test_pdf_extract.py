@@ -3,6 +3,7 @@ import os
 
 # 将项目根目录加入路径，以便导入 skill/config.py
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from skill.responses_api import response_request, response_text
 
 import fitz  # PyMuPDF
 from openai import OpenAI
@@ -65,17 +66,18 @@ client = OpenAI(
 
 print("正在调用大模型分析讲义，请稍候…\n" + "="*60)
 
-response = client.chat.completions.create(
-    model=MODEL_NAME,
-    messages=[
+response = client.responses.create(
+               model=MODEL_NAME,
+               **response_request([
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user",   "content": USER_PROMPT},
-    ],
-    temperature=0.7,
-    max_tokens=4096,
-)
+    ]),
+               temperature=0.7,
+               max_output_tokens=4096,
+               store=False,
+           )
 
-result = response.choices[0].message.content
+result = response_text(response)
 
 print("\n" + "="*60)
 print("【信息论讲义 Elite Ideas 挖掘结果】")

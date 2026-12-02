@@ -1,3 +1,4 @@
+from skill.responses_api import response_request, response_text
 import os
 import time
 import json
@@ -6,12 +7,13 @@ import threading
 from datetime import datetime, timezone
 from openai import OpenAI
 from httpx import Timeout
-from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR
+from .config import OUTPUT_DIR
+from .text_models import create_text_client, text_model
+MODEL_NAME = text_model()
 from .briefing_storage import atomic_write_text
 
 # 初始化客户端
-client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL,
-                timeout=Timeout(180, connect=10), max_retries=0)
+client = create_text_client()
 
 # 讲义存储目录
 HANDOUT_DIR = os.path.join(os.path.dirname(OUTPUT_DIR), "handouts")
@@ -119,16 +121,17 @@ def generate_handout_json(text, filename=""):
     )
 
     try:
-        response = client.chat.completions.create(
+        response = client.responses.create(
             model=MODEL_NAME,
-            messages=[
+            **response_request([
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": f"请根据以下文本生成讲义：\n\n{text[:40000]}"},
-            ],
-            response_format={"type": "json_object"},
+            ]),
+            text={'format': {'type': 'json_object'}},
             temperature=0.3,
+            store=False,
         )
-        return response.choices[0].message.content
+        return response_text(response)
     except Exception as e:
         print(f"LLM 调用错误: {e}")
         return None

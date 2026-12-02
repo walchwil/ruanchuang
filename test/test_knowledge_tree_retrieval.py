@@ -68,6 +68,15 @@ class KnowledgeTreeRetrievalTest(unittest.TestCase):
         self.assertIn("前序提问轨迹", context)
         self.assertIn("贝叶斯公式为什么要这样变形？", context)
 
+    def test_tenth_question_recalls_earlier_relevant_detour_and_recent_explanation(self):
+        trajectory = [{"query": "为什么先验要更新？", "answer": "贝叶斯把先验和证据结合。", "node_title": "贝叶斯"}]
+        trajectory += [{"query": f"力学问题{i}", "answer": f"力学解释{i}", "node_title": "物理"} for i in range(8)]
+        context = build_structure_context({"node_id": "posterior", "node_title": "贝叶斯后验", "node_path": ["概率", "后验"]},
+            trajectory, query="那这里为什么要乘？")
+        self.assertIn("为什么先验要更新", context)
+        self.assertIn("贝叶斯把先验和证据结合", context)
+        self.assertIn("力学解释7", context)
+
 
 if __name__ == "__main__":
     unittest.main()

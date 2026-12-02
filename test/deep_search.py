@@ -1,3 +1,8 @@
+from pathlib import Path
+from dotenv import load_dotenv
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from skill.responses_api import response_request, response_text
 import os
 import json
 import requests
@@ -7,7 +12,9 @@ from datetime import datetime
 
 # =================配置区域=================
 # 1. DeepSeek API 配置
-DEEPSEEK_API_KEY = "REMOVED_API_KEY"  # 【请在此处填入你的 DeepSeek Key】
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+
+DEEPSEEK_API_KEY = os.environ["LEGACY_DEEPSEEK_API_KEY"]  # 从环境变量或根 .env 读取
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 
 # 2. GitHub 配置 (建议填写，否则每小时只能搜60次)
@@ -134,15 +141,16 @@ class DeepSeekAnalyst:
         """
 
         try:
-            response = self.client.chat.completions.create(
-                model="deepseek-chat",
-                messages=[
+            response = self.client.responses.create(
+                           model="deepseek-chat",
+                           **response_request([
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
-                ],
-                stream=False
-            )
-            return response.choices[0].message.content
+                ]),
+                           stream=False,
+                           store=False,
+                       )
+            return response_text(response)
         except Exception as e:
             return f"DeepSeek 分析失败: {e}"
 

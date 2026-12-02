@@ -29,6 +29,13 @@ async def seed_test_accounts():
                 db.add(UserInformation(id=owner, email=f"native-{owner}@test", name=f"native-{owner}",
                     password=get_password_hash("Native-acceptance-only-2026")))
         db.commit()
+        if len(sys.argv) > 2 and sys.argv[2] == "classroom":
+            from database import EliteIdeaSnapshot
+            from datetime import datetime
+            for owner in (1, 2):
+                db.add(EliteIdeaSnapshot(id=f"native-memory-{owner}", user_id=owner, created_at=datetime(2025, 1, 1),
+                    title="贝叶斯与知识更新", category="概率", description=f"Owned long-term elite memory for account {owner}", instances=[]))
+            db.commit()
 
 
 @app.middleware("http")

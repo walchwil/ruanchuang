@@ -42,6 +42,8 @@ internal class KnowledgeQuestionStorage(private val pending: File, private val c
         require(r.sessionId == "tree_chat_${task.sessionTreeId}_${r.userId ?: "guest"}")
         val mapId = task.sessionTreeId.takeIf { it.matches(Regex("server_[1-9][0-9]*")) }?.removePrefix("server_")?.toIntOrNull()
         require(r.mapId == mapId && r.nLearningResults in 1..10 && r.nQaResults in 1..10)
+        require(r.answerMode in listOf("fast", "callback") && (r.answerMode != "callback" || r.userId != null))
+        require((r.nodeContent?.length ?: 0) <= 6000)
     }
 
     private fun validate(cached: CachedKnowledgeQuestion) {

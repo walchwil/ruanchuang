@@ -123,12 +123,16 @@ class NodeChatViewModel(application: Application) : AndroidViewModel(application
 
     /** Returns after durable save, so the editor can safely discard its input. */
     suspend fun send(threadKey: String, userText: String, nodeId: String, sessionTreeId: String,
-                     treeId: String, userId: Int?, nodePath: List<String>, nodeTitle: String): Boolean {
+                     treeId: String, userId: Int?, nodePath: List<String>, nodeTitle: String,
+                      answerMode: String = "callback", nodeContent: String? = null): Boolean {
+        // The conversation branch is known locally; the backend still verifies its owned evidence.
+        val parent = _threads[threadKey]?.lastOrNull { it.role == "assistant" && it.requestId != null }?.requestId
         val task = KnowledgeChatTask(RagChatRequest(
             sessionId = "tree_chat_${sessionTreeId}_${userId ?: "guest"}", query = userText.trim(),
             requestId = UUID.randomUUID().toString(), userId = userId, treeId = treeId,
             mapId = sessionTreeId.takeIf { it.matches(Regex("server_[1-9][0-9]*")) }?.removePrefix("server_")?.toIntOrNull(),
-            nodeId = nodeId, nodePath = nodePath, nodeTitle = nodeTitle
+            nodeId = nodeId, nodePath = nodePath, nodeTitle = nodeTitle,
+            answerMode = answerMode, nodeContent = nodeContent?.take(6000), parentTurnId = parent
         ), sessionTreeId, System.currentTimeMillis())
         try {
             val accepted = withContext(NonCancellable + Dispatchers.IO) {

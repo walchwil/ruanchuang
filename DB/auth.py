@@ -5,10 +5,9 @@ import secrets
 from pathlib import Path
 
 from fastapi import HTTPException
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, request_response
 from jose import JWTError, jwt
 from starlette.datastructures import FormData, QueryParams
-from starlette.routing import request_response
 
 
 def signing_key():

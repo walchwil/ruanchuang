@@ -1,3 +1,4 @@
+from skill.responses_api import response_request, response_text
 import os
 import json
 import time
@@ -7,7 +8,9 @@ from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
 from openai import OpenAI
 from httpx import Timeout
-from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME, OUTPUT_DIR
+from .config import OUTPUT_DIR
+from .text_models import create_text_client, text_model
+MODEL_NAME = text_model()
 from .review_schedule import EBBINGHAUS_INTERVALS, advance_review
 from .briefing_storage import (
     find_daily_brief_path,
@@ -21,8 +24,7 @@ from .briefing_storage import (
 import requests
 
 # 初始化客户端
-client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL,
-                timeout=Timeout(180, connect=10), max_retries=0)
+client = create_text_client()
 
 # 讲义存储目录（与 lecture_handout_generator 保持一致）
 HANDOUT_DIR = os.path.join(os.path.dirname(OUTPUT_DIR), "handouts")
@@ -103,16 +105,17 @@ def generate_briefing_from_handouts(handouts: list[dict], target_date: str) -> d
 """
 
     try:
-        response = client.chat.completions.create(
+        response = client.responses.create(
             model=MODEL_NAME,
-            messages=[
+            **response_request([
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": f"以下是今天所有讲义的摘要：\n\n{compressed}"},
-            ],
-            response_format={"type": "json_object"},
+            ]),
+            text={'format': {'type': 'json_object'}},
             temperature=0.4,
+            store=False,
         )
-        raw = response.choices[0].message.content
+        raw = response_text(response)
         return json.loads(raw)
     except Exception as e:
         raise RuntimeError(f"LLM 调用失败: {e}")
@@ -323,16 +326,17 @@ def generate_prompt_questions(posterior_insight: str, key_concepts: str, count: 
 """
 
     try:
-        response = client.chat.completions.create(
+        response = client.responses.create(
             model=MODEL_NAME,
-            messages=[
+            **response_request([
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_msg},
-            ],
-            response_format={"type": "json_object"},
+            ]),
+            text={'format': {'type': 'json_object'}},
             temperature=0.4,
+            store=False,
         )
-        obj = json.loads(response.choices[0].message.content)
+        obj = json.loads(response_text(response))
         items = obj.get("prompt_questions")
         if not isinstance(items, list):
             raise ValueError("prompt_questions not a list")
@@ -491,16 +495,17 @@ def generate_briefing_from_pdf_text(
 """
 
     try:
-        response = client.chat.completions.create(
+        response = client.responses.create(
             model=MODEL_NAME,
-            messages=[
+            **response_request([
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_msg},
-            ],
-            response_format={"type": "json_object"},
+            ]),
+            text={'format': {'type': 'json_object'}},
             temperature=0.4,
+            store=False,
         )
-        raw = response.choices[0].message.content
+        raw = response_text(response)
         return json.loads(raw)
     except Exception as e:
         raise RuntimeError(f"LLM 调用失败: {e}")
@@ -678,16 +683,17 @@ def _update_briefing_via_llm(original: dict, user_reflect: str) -> dict:
         return {"posterior_insight": merged_pi, "key_concepts": merged_kc}
 
     try:
-        response = client.chat.completions.create(
+        response = client.responses.create(
             model=MODEL_NAME,
-            messages=[
+            **response_request([
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_msg},
-            ],
-            response_format={"type": "json_object"},
+            ]),
+            text={'format': {'type': 'json_object'}},
             temperature=0.4,
+            store=False,
         )
-        return json.loads(response.choices[0].message.content)
+        return json.loads(response_text(response))
     except Exception as e:
         raise RuntimeError(f"LLM 调用失败: {e}")
 

@@ -2,10 +2,11 @@ import os
 import json
 import time
 import glob
+import uuid
+from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
 
-from .config import ZHIZENGZENG_API_KEY, ZHIZENGZENG_BASE_URL, MODEL_NAME
 from run.services.elite_ideas_persistence import _atomic_write_json
 from run.services.learning_db import api_base_url, requests_session_for_url
 from run.services.brief_inputs import owned_brief_pages
@@ -70,6 +71,7 @@ def _load_screenshot_info(path: str) -> dict:
     record = _load_json(path)
     return {
         "meta": {
+            "photo_id": record.get("photo_id"),
             "source_file": record.get("source_file"),
             "image_path": record.get("image_path"),
             "screenshot_timestamp": record.get("screenshot_timestamp"),
@@ -127,30 +129,22 @@ def _owned_remote_screenshots(target_date, user_id, existing_ids):
     """Recover inputs from durable DB even on a generation node without the original archive directory."""
     if os.getenv("LEARNING_DB_DISABLE") == "1": return [], []
     base = api_base_url()
-    found, paths = [], []
-    params = {"user_id": user_id, "target_date": target_date, "limit": 100}
     with requests_session_for_url(base) as session:
-        while True:
-            response = session.get(f"{base}/photos", params=params, timeout=10)
-            response.raise_for_status()
-            page = response.json()
-            for photo in page:
-                if photo["user_id"] != user_id: raise ValueError("Wrong screenshot input owner")
-                key = f"user{user_id}_{photo['id']}"
-                if not photo["analyzed"] or key in existing_ids: continue
-                detail = session.get(f"{base}/photos/{photo['id']}/analysis", params={"user_id": user_id}, timeout=10)
-                detail.raise_for_status()
-                record = detail.json()
-                if record["user_id"] != user_id or record["id"] != photo["id"]: raise ValueError("Wrong screenshot analysis owner")
-                found.append({"meta": {"source_file": photo["file_name"], "screenshot_datetime": photo["created_at"], "photo_id": key},
-                    "extracted": record["analysis"].get("data", record["analysis"])})
-                paths.append(f"photo:{photo['id']}")
-                existing_ids.add(key)
-            if len(page) < 100: break
-            cursor = (page[-1]["created_at"], page[-1]["id"])
-            if cursor == (params.get("before_created_at"), params.get("before_id")): raise ValueError("Screenshot input cursor did not advance")
-            params.update(before_created_at=cursor[0], before_id=cursor[1])
+        response = session.get(base + "/sparky/discovery/inputs",
+            params={"user_id": user_id, "external_date": target_date}, timeout=(0.5, 8))
+        response.raise_for_status()
+        page = response.json()
+    if page.get("user_id") != user_id or page.get("external_date") != target_date:
+        raise ValueError("Wrong screenshot input owner/date")
+    found, paths = [], []
+    for row in page["items"]:
+        key = row["meta"]["photo_id"]
+        if key in existing_ids: continue
+        found.append(row)
+        paths.append("photo:" + key.removeprefix(f"user{user_id}_"))
+        existing_ids.add(key)
     return found, paths
+
 
 
 def _brief_minimal_view(brief: dict) -> dict:
@@ -176,12 +170,14 @@ def _build_prompt_payload(
     date_b: str,
     extracurricular_screenshots: list[dict],
     in_class_daily_briefs: list[dict],
+    in_class_elite_ideas: Optional[list[dict]] = None,
 ) -> dict:
     return {
         "date_a": date_a,
         "date_b": date_b,
         "extracurricular_screenshots": extracurricular_screenshots,
         "in_class_daily_briefs": [_brief_minimal_view(b) for b in in_class_daily_briefs],
+        "in_class_elite_ideas": in_class_elite_ideas or [],
     }
 
 
@@ -205,6 +201,7 @@ def process_sparklink_brief(
     use_mock: bool = False,
     analysis_dir: Optional[str] = None,
     daily_briefs_dir: Optional[str] = None,
+    agent_run_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """生成 SparkLink 融合简报：date_a(课外截图) × date_b(课内简报)。
 
@@ -228,29 +225,14 @@ def process_sparklink_brief(
     if user_id <= 0: raise ValueError("SparkyLink requires a known input owner")
     scope_path = archived_at + ".scope"
 
-    # Cache: if already generated and caller doesn't force regeneration, reuse on-disk file.
-    if not force_regen and os.path.exists(archived_at) and os.path.exists(scope_path):
-        try:
-            cached = _load_json(archived_at)
-            if isinstance(cached, dict) and cached.get("user_id") == user_id and _load_json(scope_path) == {"user_id": user_id, "version": 1}:
-                _validate_brief_schema(cached)
-                return {
-                    "success": True,
-                    "stage": "cache_hit",
-                    "briefing": cached,
-                    "archived_at": archived_at,
-                    "inputs": {
-                        "date_a": date_a,
-                        "date_b": date_b,
-                        "use_mock": use_mock,
-                        "force_regen": force_regen,
-                    },
-                }
-        except Exception:
-            # Cache is broken/outdated; fall through to regenerate.
-            pass
+    # New requests use current reflections and ideas. Date-pair caches hid updates.
+    # Same-request retries remain deduplicated by generate_owned_link / graph checkpoint.
 
     start = time.time()
+    began = time.monotonic()
+    from run.services.sparky_agent import Budgets
+    budgets = Budgets.from_env()
+    deadline = began + budgets.seconds
 
     screenshot_paths = _resolve_screenshot_files_for_date(target_date=date_a, analysis_dir=analysis_dir, user_id=user_id)
     extracurricular = [_load_screenshot_info(p) for p in screenshot_paths]
@@ -265,79 +247,52 @@ def process_sparklink_brief(
         if os.getenv("LEARNING_DB_DISABLE") != "1": raise
     if not extracurricular: raise FileNotFoundError(f"日期 {date_a} 没有可验证归属的截图分析，旧无归属结果保留待迁移")
 
-    in_class_briefs, brief_paths = _load_all_briefs_by_date(target_date=date_b, daily_briefs_dir=daily_briefs_dir, user_id=user_id)
+    try:
+        in_class_briefs, brief_paths = _load_all_briefs_by_date(target_date=date_b, daily_briefs_dir=daily_briefs_dir, user_id=user_id)
+    except FileNotFoundError:
+        # A poor date choice can be rescued by history search.
+        in_class_briefs, brief_paths = [], []
 
+    from run.services.sparky_search import LearningSources, digest
+    from run.services.sparky_agent import SparkyAgent
+    root = Path(__file__).resolve().parents[1]
+    primary = []
+    for brief, path in zip(in_class_briefs, brief_paths):
+        view = _brief_minimal_view(brief)
+        identity = path if path.startswith("daily-brief:") else "local-brief:" + Path(path).name
+        title = "、".join(view["source_handouts"]) or "每日简报"
+        cache_payload = {key: view[key] for key in ("posterior_insight", "key_concepts", "source_handouts")}
+        text = str(view["posterior_insight"] or "") + "\n" + str(view["key_concepts"] or "")
+        primary.append({"source_id": identity, "kind": "brief", "target_date": date_b, "title": title,
+            "text": text, "revision": digest([title, text, cache_payload]), "payload": cache_payload})
+    provider = LearningSources(user_id, root, session_factory=requests_session_for_url,
+        local_sources=primary, deadline=deadline)
+    import requests
+    try:
+        extra = provider.selected_extras(date_b)
+    except (requests.RequestException, OSError):
+        provider.unavailable.append("selected_auxiliary_material")
+        extra = []
     prompt_payload = _build_prompt_payload(
-        date_a=date_a,
-        date_b=date_b,
-        extracurricular_screenshots=extracurricular,
+        date_a=date_a, date_b=date_b, extracurricular_screenshots=extracurricular,
         in_class_daily_briefs=in_class_briefs,
+        in_class_elite_ideas=[row["payload"] for row in extra if row["kind"] == "elite"],
     )
-
-    system_prompt = """
-你是 SparkLink 学习关联引擎。
-
-任务：
-- 输入由两部分组成：
-  1) date_a：当天截图提取结果（课外信息，可能多条截图）
-  2) date_b：当天所有每日简报（课内知识，可能多份简报）
-- 你的目标是：用 date_a 的课外知识去“关联/补充/映射” date_b 的课内知识，产出一份可直接作为学习回顾的融合简报。
-
-你必须重点分析：
-1) date_a 截图提取结果里出现的核心概念、公式、术语、题型、任务线索（课外）。
-2) date_b 简报里的重点知识点、方法论、练习建议（课内）。
-3) 关联点：明确指出“课外信息如何帮助理解/应用/复习课内内容”，至少给出 5 条具体关联点。
-
-输出必须是 JSON，且只允许两个字段：
-{
-  "posterior_insight": "约150字封面摘要",
-  "key_concepts": "不少于500字的融合简报正文"
-}
-
-约束：
-1) 不要虚构输入中没有的信息。
-2) 必须写出清晰的“关联点列表”（编号 1-5+），每条要包含：课外线索 -> 对应课内要点 -> 关联理由。
-3) key_concepts 建议结构：
-   - 课外信息要点（date_a）
-   - 课内简报要点（date_b）
-   - 关联点列表（核心）
-   - 建议的复习/练习路径
-4) 仅返回 JSON，不要输出多余文字。
-""".strip()
-
-    if use_mock:
-        merged = {
-            "posterior_insight": f"Mock: 已完成 {date_a}（课外截图）与 {date_b}（课内简报）的知识关联融合。",
-            "key_concepts": (
-                "Mock: 这是用于联调的融合简报正文。\n"
-                "- 课外信息要点：已从 date_a 扫描到截图提取结果。\n"
-                "- 课内简报要点：已从 date_b 扫描到当日全部简报文件。\n"
-                "- 关联点列表：\n"
-                "  1) 课外概念A -> 课内知识点X -> 理由（Mock）。\n"
-                "  2) 课外概念B -> 课内知识点Y -> 理由（Mock）。\n"
-                "  3) 课外题型C -> 课内方法Z -> 理由（Mock）。\n"
-                "  4) 课外线索D -> 课内复习建议W -> 理由（Mock）。\n"
-                "  5) 课外疑点E -> 课内易错点V -> 理由（Mock）。\n"
-                "- 后续：关闭 mock 将调用真实模型生成。"
-            ),
-        }
-    else:
-        from openai import OpenAI
-
-        if not (ZHIZENGZENG_API_KEY or "").strip():
-            raise RuntimeError("Missing ZHIZENGZENG_API_KEY")
-
-        client = OpenAI(api_key=ZHIZENGZENG_API_KEY, base_url=ZHIZENGZENG_BASE_URL)
-        response = client.chat.completions.create(
-            model=MODEL_NAME,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": json.dumps(prompt_payload, ensure_ascii=False)},
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.3,
-        )
-        merged = json.loads(response.choices[0].message.content)
+    run_key = digest([user_id, agent_run_id or uuid.uuid4().hex])
+    runtime = Path(daily_briefs_dir).parent / "sparky_agents" / f"user{user_id}_{run_key}"
+    agent = SparkyAgent(provider, runtime, mock=use_mock, budgets=budgets, deadline=deadline)
+    if not use_mock and os.getenv("LEARNING_DB_DISABLE") != "1":
+        from run.services.sparky_cache import SparkyCache
+        agent.cache = SparkyCache(user_id, session_factory=requests_session_for_url, deadline=deadline)
+    merged = agent.run(date_a=date_a, date_b=date_b,
+        screenshots=prompt_payload["extracurricular_screenshots"], sources=primary + extra)
+    if agent.cache and merged["discovery_status"] == "found" and not merged["cache_ids"]:
+        try:
+            receipt = agent.cache.publish(merged)
+            merged["cache_publication"] = "stored" if receipt else "ineligible"
+        except Exception as error:
+            merged["cache_publication"] = "pending"
+            merged["trace"].append({"node": "cache_publication", "error": type(error).__name__})
 
     # 与原每日简报保持同结构，避免前端改动
     target_date = date_b
@@ -346,7 +301,13 @@ def process_sparklink_brief(
     ).strftime("%Y-%m-%d")
 
     source_handouts: list[str] = []
-    for b in in_class_briefs:
+    actual_ids = {source["source_id"] for source in merged["actual_sources"]}
+    used_briefs = [row["payload"] for row in primary + extra
+        if row["source_id"] in actual_ids and row["kind"] == "brief"]
+    for source in merged["actual_sources"]:
+        if source["kind"] == "brief" and source["source_id"] not in {row["source_id"] for row in primary + extra}:
+            source_handouts.append(source["title"])
+    for b in used_briefs:
         if isinstance(b, dict):
             source_handouts.extend(_brief_sources(b))
 
@@ -372,7 +333,7 @@ def process_sparklink_brief(
     if save_to_file:
         os.makedirs(daily_briefs_dir, exist_ok=True)
         _atomic_write_json(archived_at, briefing)
-        _atomic_write_json(scope_path, {"user_id": user_id, "version": 1})
+        _atomic_write_json(scope_path, {"user_id": user_id, "version": 2})
         wrote_path = archived_at
 
     return {
@@ -380,6 +341,7 @@ def process_sparklink_brief(
         "stage": "generated",
         "briefing": briefing,
         "archived_at": wrote_path,
+        "agent": merged,
         "inputs": {
             "date_a": date_a,
             "date_b": date_b,

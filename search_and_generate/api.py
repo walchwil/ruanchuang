@@ -1,6 +1,6 @@
 """Shared API-key helpers and the GitHub-search FastAPI service.
 
-The original workspace used this module for the Bocha/Qwen client helpers;
+The original workspace used this module for search/model client helpers;
 the imported repository later added the GitHub-search HTTP endpoints here.
 Both responsibilities are kept so existing search/generation callers and the
 Android-facing API remain available from one module.
@@ -10,8 +10,11 @@ import os
 import sys
 from datetime import date
 from typing import Any, Dict, List, Optional
+from pathlib import Path
 
 from openai import OpenAI
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 def _read_env_value(name: str) -> Optional[str]:
@@ -32,14 +35,9 @@ def get_bocha_api_key():
     return _read_env_value("BOCHA_API_KEY")
 
 
-def get_qwen_client():
-    qwen_api_key = _read_env_value("DASHSCOPE_API_KEY")
-    if not qwen_api_key:
-        return None
-    return OpenAI(
-        api_key=qwen_api_key,
-        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-    )
+def get_text_client():
+    from skill.text_models import create_text_client
+    return create_text_client()
 
 
 # GitHub-search service -----------------------------------------------------
