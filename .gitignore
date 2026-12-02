@@ -3,12 +3,16 @@
 .env.*
 !.env.example
 
-# 密钥类配置（skill/config.py 现已是 secret-free 的 env 入口；可留可提交）
+# Ignore local configuration, but share the secret-free environment loader.
 config.py
+!/skill/config.py
 
 .venv/
 __pycache__/
+*.py[cod]
 .vscode/
+.idea/
+.pytest_cache/
 data/*.db
 data/*.db-*
 # ChromaDB is runtime vector storage; keep it out of source control.
@@ -27,5 +31,29 @@ chroma_db/
 /outputs/
 /backups/
 /archive_objects/
+/.tools/
+/.demo/
 /data/development-jwt.key
 /data/legacy_ownership.json
+/data/sparky_agents/
+/data/sparky_search/
+
+# New runtime records and downloaded models stay local. Previously committed
+# example fixtures remain tracked unless explicitly removed from the index.
+/data/
+/ASR_in_mobile/
+/mem0_storage/
+/tmp/
+
+# Keep editable design documents and their image assets; ignore exported PDFs,
+# live QA reports, browser screenshots and document-generation intermediates.
+/output/*
+!/output/backend-qa-check.md
+!/output/pdf/
+/output/pdf/*
+!/output/pdf/*.md
+!/output/pdf/提交前说明.txt
+!/output/pdf/配图素材/
+/output/pdf/配图素材/*
+!/output/pdf/配图素材/*.png
+!/output/pdf/配图素材/*.jpeg
