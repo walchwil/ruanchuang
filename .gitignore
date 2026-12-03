@@ -57,3 +57,8 @@ chroma_db/
 /output/pdf/配图素材/*
 !/output/pdf/配图素材/*.png
 !/output/pdf/配图素材/*.jpeg
+
+# Optional legacy Mem0 experiments remain local and are not published.
+/mem0_xwj/
+/mem0/
+/cloud/
